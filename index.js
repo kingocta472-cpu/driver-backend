@@ -1624,6 +1624,58 @@ app.post('/api/payment/create-order', verifyFirebaseToken, async (req, res) => {
     }
 });
 
+// Recover a captured Razorpay payment when the Android checkout callback or
+// webhook delivery was missed. The client sends ONLY the Payment ID; the
+// server fetches the payment and its linked order directly from Razorpay.
+// This endpoint never creates a new order or initiates another charge.
+app.post('/api/payment/recover', verifyFirebaseToken, async (req, res) => {
+    try {
+        const phone = getAuthenticatedPhone(req);
+        const paymentId = String(req.body.paymentId || '').trim();
+        if (!phone) return res.status(401).json({ success: false, message: 'Authenticated driver required.' });
+        if (!/^pay_[A-Za-z0-9]+$/.test(paymentId)) return res.status(400).json({ success: false, message: 'Valid Razorpay Payment ID is required.' });
+
+        let payment;
+        try {
+            payment = await withTimeout(getRazorpay().payments.fetch(paymentId), 12000, 'Razorpay payment recovery');
+        } catch (fetchError) {
+            console.error('RAZORPAY PAYMENT RECOVERY FETCH ERROR:', fetchError.message || fetchError);
+            return res.status(503).json({ success: false, pending: true, message: 'Payment status is temporarily unavailable. Please retry verification; do not pay again.' });
+        }
+
+        const orderId = String(payment.order_id || '').trim();
+        if (!orderId) return res.status(400).json({ success: false, message: 'This payment is not linked to a Razorpay order.' });
+        if (String(payment.status || '').toLowerCase() !== 'captured') {
+            const status = String(payment.status || 'unknown').toLowerCase();
+            return res.status(status === 'authorized' ? 202 : 409).json({
+                success: false,
+                pending: status === 'authorized',
+                message: status === 'authorized' ? 'Payment is authorized but not captured yet. Retry verification later; do not pay again.' : `Payment is not captured. Current status: ${status}.`
+            });
+        }
+
+        const orderData = await ensureRazorpayOrderRecord(orderId, phone);
+        if (normalizePhone(orderData.phone) !== phone) return res.status(403).json({ success: false, message: 'Payment order does not belong to this driver.' });
+        if (Number(payment.amount || 0) !== Number(orderData.amountPaise || 0)) return res.status(400).json({ success: false, message: 'Captured payment amount does not match the plan order.' });
+        if (String(payment.currency || '').toUpperCase() !== 'INR' || String(orderData.currency || '').toUpperCase() !== 'INR') {
+            return res.status(400).json({ success: false, message: 'Payment currency mismatch.' });
+        }
+
+        const result = await processPlanActivation(orderId, paymentId, 'RAZORPAY_RECOVERY');
+        return res.json({
+            success: true,
+            alreadyProcessed: result.alreadyProcessed,
+            planType: result.planType,
+            planExpiry: result.planExpiry,
+            planExpiryIso: result.planExpiry ? new Date(result.planExpiry).toISOString() : null,
+            message: `${result.planType} plan is active. Return to the app and refresh plan status.`
+        });
+    } catch (error) {
+        console.error('RAZORPAY PAYMENT RECOVERY ERROR:', error.message || error);
+        return res.status(500).json({ success: false, pending: true, message: 'Payment was received but activation could not be completed yet. Retry verification; do not pay again.' });
+    }
+});
+
 app.post('/api/payment/verify', verifyFirebaseToken, async (req, res) => {
     try {
         const phone = getAuthenticatedPhone(req);
