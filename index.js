@@ -1,5 +1,5 @@
 /*
- * Driver Ride Picker backend. (ULTRA FAST PAYMENT + 100% ACTIVATION)
+ * Driver Ride Picker backend. (ULTRA FAST PAYMENT + 100% ACTIVATION + SELF-HEALING)
  */
 
 const express = require('express');
@@ -180,7 +180,6 @@ function getRazorpay() {
     const keySecret = String(process.env.RAZORPAY_KEY_SECRET || '').trim();
     if (!keyId || !keySecret) throw new Error('Razorpay keys are missing.');
 
-    // Reuse the SDK client across warm serverless invocations.
     if (razorpayClientCache.client &&
         razorpayClientCache.keyId === keyId &&
         razorpayClientCache.keySecret === keySecret) {
@@ -302,7 +301,15 @@ async function verifyPayUTransaction(txnid, cfg) {
 async function processPlanActivation(orderId, paymentId, paymentGateway) {
     const db = getDB();
     const orderRef = db.collection('paymentOrders').doc(orderId);
-    const orderSnapshot = await orderRef.get();
+    let orderSnapshot = await orderRef.get();
+    
+    // Safety fallback if order is missing during auto-heal
+    if (!orderSnapshot.exists) {
+        if (paymentGateway.includes('RAZORPAY')) {
+            await ensureRazorpayOrderRecord(orderId);
+            orderSnapshot = await orderRef.get();
+        }
+    }
     if (!orderSnapshot.exists) throw new Error('Order not found');
 
     const orderData = orderSnapshot.data() || {};
@@ -327,9 +334,6 @@ async function processPlanActivation(orderId, paymentId, paymentGateway) {
     let alreadyProcessed = false;
 
     // The payment order and the user's plan are committed in ONE transaction.
-    // If an older deployment ever left an order marked paid without the user's
-    // plan, retry repairs the user from the order's recorded expiry. It never
-    // adds the same duration a second time.
     await db.runTransaction(async transaction => {
         const freshOrderSnapshot = await transaction.get(orderRef);
         const freshUserSnapshot = await transaction.get(userRef);
@@ -400,9 +404,6 @@ async function processPlanActivation(orderId, paymentId, paymentGateway) {
 
 // ============================================================
 // VERIFIED PAYMENT ORDER RECOVERY
-// Payment checkout creation must not wait for a Firestore write.
-// Unpaid orders are reconstructed from signed/provider-verified metadata
-// only when a payment is being verified or a trusted webhook arrives.
 // ============================================================
 async function ensureRazorpayOrderRecord(orderId, expectedPhone = '', suppliedOrder = null) {
     if (!orderId || typeof orderId !== 'string') throw new Error('Invalid Razorpay order reference.');
@@ -515,7 +516,7 @@ async function ensurePayUOrderRecord(txnid, trustedTransaction, expectedPhone = 
 }
 
 // ============================================================
-// CONFIG MERGE & VALIDATOR (Same as before)
+// CONFIG MERGE & VALIDATOR
 // ============================================================
 function mergeStrategies(baseStrategies, overrideStrategies) {
     const result = {};
@@ -681,8 +682,6 @@ const DEFAULT_RIDE_BOT_CONFIG = {
     global: { bot_enabled: true, auto_accept_enabled: true, max_ride_cycle_duration_ms: 8000, maxRideCycleDurationMs: 8000, watchdog_interval_ms: 2000, watchdogIntervalMs: 2000, config_refresh_interval_ms: 3600000, configRefreshIntervalMs: 3600000, health_check_interval_ms: 3600000, healthCheckIntervalMs: 3600000, node_null_delay_ms: 20, nodeNullDelayMs: 20, debounce_normal_ms: 5, debounceNormalMs: 5, debounce_slow_ms: 20, debounceSlowMs: 20, location_min_time_ms: 5000, locationMinTimeMs: 5000, location_min_distance_m: 50, locationMinDistanceM: 50, plan_offline_grace_ms: 1800000, planOfflineGraceMs: 1800000 },
     controls: { bot_enabled: true, auto_accept_enabled: true },
     // Conservative remote timing profile.
-    // Strategy order remains: normal (original/default) -> medium (fallback) -> high_speed (last fallback).
-    // Both camelCase and snake_case keys are sent for compatibility with existing APK builds.
     strategies: {
         normal: {
             attempts: 6,
@@ -718,9 +717,6 @@ function normalizeRideBotConfig(config) {
     globalConfig.max_ride_cycle_duration_ms = safeCycle; globalConfig.maxRideCycleDurationMs = safeCycle;
     globalConfig.watchdog_interval_ms = safeWatchdog; globalConfig.watchdogIntervalMs = safeWatchdog;
 
-    // Normalize strategy timing on the server so old Redis overrides cannot
-    // re-introduce extremely short 5-20ms tap/verification loops.
-    // The Android APK still decides whether and how it executes these strategies.
     if (!normalized.strategies || typeof normalized.strategies !== 'object' || Array.isArray(normalized.strategies)) {
         normalized.strategies = {};
     }
@@ -743,8 +739,6 @@ function normalizeRideBotConfig(config) {
         }
     };
 
-    // Keep the known Strategy 1 and Strategy 2 profiles intact.
-    // Strategy 3 remains the final fallback and is less aggressive than the old 5ms profile.
     normalized.strategies.normal = { ...strategyProfiles.normal };
     normalized.strategies.medium = { ...strategyProfiles.medium };
     normalized.strategies.high_speed = { ...strategyProfiles.high_speed };
@@ -780,7 +774,6 @@ async function verifyFirebaseToken(req, res, next) {
         const decoded = await decodeFirebaseToken(req);
         if (!decoded.uid) return res.status(401).json({ success: false, message: 'Invalid Firebase user.' });
 
-        // 🔥 FAST PATH: Use phone from token claims if available
         if (decoded.phone) {
             req.firebaseUser = { uid: decoded.uid, phone: normalizePhone(decoded.phone), decodedToken: decoded };
             return next();
@@ -863,11 +856,7 @@ async function createUniqueReferralCode(db, userRef) {
 // ============================================================
 app.get('/', (req, res) => { res.send('Driver Ride Picker Backend is Running!'); });
 
-// Compatibility-only endpoint for older APKs.
-// This does NOT check versions, read Redis, or force an update.
-// To stop the request itself, the APK must stop calling this endpoint.
 app.get('/api/app/update', (req, res) => {
-    // s-maxage => Vercel CDN answers repeat calls WITHOUT running the function (no CPU).
     res.set('Cache-Control', 'public, max-age=86400, s-maxage=86400, stale-while-revalidate=604800');
     return res.status(200).json({
         success: true,
@@ -886,14 +875,9 @@ app.get('/api/app/update', (req, res) => {
     });
 });
 
-// /api/config/ride-bot removed: new APK has built-in defaults and no longer calls it.
-
-// New APK only: versioned remote-config endpoint.
-// The legacy /api/config/ride-bot route remains removed and is not re-enabled.
 app.get('/api/v2/config/ride-bot', async (req, res) => {
     res.set('Cache-Control', 'no-store');
 
-    // Serve the last known-good response from this warm instance when available.
     if (rideConfigCache.body && Date.now() - rideConfigCache.at < RIDE_CONFIG_CACHE_MS) {
         return res.status(200).json(rideConfigCache.body);
     }
@@ -917,13 +901,10 @@ app.get('/api/v2/config/ride-bot', async (req, res) => {
     } catch (error) {
         console.error('V2 RIDE CONFIG READ ERROR:', error.message || error);
 
-        // Redis outage: keep serving last known-good config if this instance has one.
         if (rideConfigCache.body) {
             return res.status(200).json(rideConfigCache.body);
         }
 
-        // First request on a cold instance: safe code defaults, without persisting
-        // a failed Redis read as the last known-good remote configuration.
         return res.status(200).json({
             success: true,
             version: RIDE_BOT_CONFIG_VERSION_FALLBACK,
@@ -986,11 +967,7 @@ app.post('/api/admin/platform/package/add', async (req, res) => {
 app.get('/api/admin/config/version', async (req, res) => { if (!verifyAdminToken(req)) return res.status(401).json({ success: false, message: 'Unauthorized.' }); try { return res.json({ success: true, version: await getRideBotConfigVersion(), source: 'redis-or-env-fallback' }); } catch (error) { return res.status(500).json({ success: false, message: 'Unable to read config version.' }); } });
 app.post('/api/admin/config/bump', async (req, res) => { if (!verifyAdminToken(req)) return res.status(401).json({ success: false, message: 'Unauthorized.' }); try { const current = await getRideBotConfigVersion(); const next = current + 1; await redis.set(RIDE_BOT_CONFIG_VERSION_KEY, String(next)); clearRideConfigCache(); return res.json({ success: true, previousVersion: current, newVersion: next, message: `Config version bumped to ${next}.` }); } catch (error) { return res.status(500).json({ success: false, message: 'Unable to bump config version.' }); } });
 app.post('/api/admin/config/set', async (req, res) => { if (!verifyAdminToken(req)) return res.status(401).json({ success: false, message: 'Unauthorized.' }); try { const requested = Number(req.body.version); if (!Number.isFinite(requested) || requested <= 0 || !Number.isInteger(requested)) return res.status(400).json({ success: false, message: 'version must be a positive integer.' }); await redis.set(RIDE_BOT_CONFIG_VERSION_KEY, String(requested)); clearRideConfigCache(); return res.json({ success: true, newVersion: requested }); } catch (error) { return res.status(500).json({ success: false, message: 'Unable to set config version.' }); } });
-// Compatibility no-op: health telemetry is disabled; no DB/Redis writes.
-app.post('/api/health/report', (req, res) => {
-    res.set('Cache-Control', 'no-store');
-    return res.status(200).json({ success: true, accepted: false, disabled: true });
-});
+app.post('/api/health/report', (req, res) => { res.set('Cache-Control', 'no-store'); return res.status(200).json({ success: true, accepted: false, disabled: true }); });
 app.get('/api/admin/dashboard', (req, res) => { if (!verifyAdminToken(req)) return res.status(401).json({ error: 'Unauthorized' }); return res.status(200).json({ success: true, disabled: true, message: 'Telemetry dashboard is disabled.' }); });
 app.get('/api/admin/tracker', (req, res) => { return res.status(200).json({ success: true, disabled: true, message: 'Driver activity tracking is disabled.' }); });
 app.get('/api/test', (req, res) => { res.json({ success: true, message: 'Android app successfully connected to Firebase backend!', timestamp: new Date().toISOString() }); });
@@ -1012,7 +989,6 @@ app.post('/api/auth/login', verifyAppCheck, async (req, res) => {
         const db = getDB();
         const userRef = db.collection('users').doc(phone);
 
-        // Run independent Firestore reads together to reduce login round trips.
         const [lockState, existingUserDoc] = await Promise.all([
             getPinLockState(db, phone),
             userRef.get()
@@ -1051,7 +1027,6 @@ app.post('/api/auth/login', verifyAppCheck, async (req, res) => {
             if (userData.authMethod !== 'pin') updates.authMethod = 'pin';
             if (!userData.referralCode) updates.referralCode = await createUniqueReferralCode(db, userRef);
 
-            // Avoid a Firestore write on every normal login when nothing changed.
             if (Object.keys(updates).length > 0) {
                 updates.updatedAt = admin.firestore.FieldValue.serverTimestamp();
                 await userRef.update(updates);
@@ -1173,7 +1148,6 @@ app.post('/api/auth/login', verifyAppCheck, async (req, res) => {
 
         await clearPinFailures(db, phone);
         
-        // 🔥 FAST PATH: Include phone in custom token so app doesn't need DB later
         const firebaseCustomToken = await admin.auth().createCustomToken(driverFirebaseUid, { driver: true, phone: phone });
 
         let referralCount = 0;
@@ -1200,23 +1174,113 @@ app.post('/api/auth/login', verifyAppCheck, async (req, res) => {
     } catch (error) { console.error('PIN LOGIN ERROR:', error); return res.status(500).json({ success: false, message: 'Server error: ' + error.message }); }
 });
 
-// Do not cache plan validity for 30 minutes here. Payment activation/expiry
-// must be visible immediately after verified payment. Reduce polling in the APK.
+// SELF-HEALING BALANCE ENDPOINT
 app.get('/api/user/balance/:phone', verifyFirebaseToken, async (req, res) => {
     try {
         const phone = normalizePhone(req.params.phone);
         if (!phoneMatchesAuthenticatedUser(req, phone)) return res.status(403).json({ success: false, message: 'You can only access your own account.' });
         res.set('Cache-Control', 'private, no-store');
+        
+        let data = null;
+        let activePlan = PLAN_TYPE_NONE;
+        let planExpiry = 0;
+        let isUnlimited = false;
+
         const hit = balanceCache.get(phone);
-        if (hit && Date.now() - hit.at < BALANCE_CACHE_MS) return res.json(hit.body);
-        const snapshot = await getDB().collection('users').doc(phone).get();
-        if (!snapshot.exists) return res.status(404).json({ success: false, message: 'Driver account not found.' });
-        const data = snapshot.data() || {};
-        const referralCount = Number(data.referralCount || 0); const planExpiry = Number(data.planExpiry || 0);
-        const activePlan = getActivePlanType(data); const isUnlimited = planExpiry > Date.now();
+        if (hit && Date.now() - hit.at < BALANCE_CACHE_MS) {
+            data = hit.data;
+            activePlan = hit.activePlan;
+            planExpiry = hit.planExpiry;
+            isUnlimited = hit.isUnlimited;
+        } else {
+            const snapshot = await getDB().collection('users').doc(phone).get();
+            if (!snapshot.exists) return res.status(404).json({ success: false, message: 'Driver account not found.' });
+            data = snapshot.data() || {};
+            activePlan = getActivePlanType(data);
+            planExpiry = Number(data.planExpiry || 0);
+            isUnlimited = planExpiry > Date.now();
+        }
+
+        // SELF-HEALING: Auto-recover stuck payments
+        if (!isUnlimited) {
+            const healKey = `heal_${phone}`;
+            const lastHeal = balanceCache.get(healKey) || 0;
+            if (Date.now() - lastHeal > 60000) { // Once per minute max
+                balanceCache.set(healKey, Date.now());
+                try {
+                    const db = getDB();
+                    const recentOrders = await db.collection('paymentOrders')
+                        .where('phone', '==', phone)
+                        .orderBy('createdAt', 'desc')
+                        .limit(5)
+                        .get();
+                    
+                    for (const orderDoc of recentOrders.docs) {
+                        const order = orderDoc.data();
+                        const createdAt = order.createdAt && typeof order.createdAt.toMillis === 'function' ? order.createdAt.toMillis() : (order.createdAt ? new Date(order.createdAt).getTime() : 0);
+                        
+                        // Only check recent orders (last 24 hours)
+                        if (Date.now() - createdAt > 24 * 60 * 60 * 1000) continue;
+
+                        if (order.status === 'paid') {
+                            // Order is paid but user plan might not be updated
+                            try {
+                                const result = await processPlanActivation(orderDoc.id, order.paymentId || '', order.paymentGateway || 'RAZORPAY_AUTO_HEAL');
+                                planExpiry = result.planExpiry;
+                                activePlan = result.planType;
+                                isUnlimited = true;
+                                const freshUser = await db.collection('users').doc(phone).get();
+                                data = freshUser.data() || {};
+                                break;
+                            } catch (e) {
+                                console.error('AUTO HEAL PAID ORDER ERROR:', e.message || e);
+                            }
+                        } else if (order.status === 'created') {
+                            // Order is created, check gateway status directly
+                            if (order.orderId && order.orderId.startsWith('order_')) { // Razorpay
+                                try {
+                                    const payments = await getRazorpay().orders.fetchPayments(order.orderId);
+                                    const captured = payments.items.find(p => p.status === 'captured');
+                                    if (captured) {
+                                        const result = await processPlanActivation(order.orderId, captured.id, 'RAZORPAY_AUTO_HEAL');
+                                        planExpiry = result.planExpiry;
+                                        activePlan = result.planType;
+                                        isUnlimited = true;
+                                        const freshUser = await db.collection('users').doc(phone).get();
+                                        data = freshUser.data() || {};
+                                        break;
+                                    }
+                                } catch (e) { console.error('AUTO HEAL RAZORPAY ERROR:', e.message || e); }
+                            } else if (order.txnid) { // PayU
+                                try {
+                                    const verified = await verifyPayUTransaction(order.txnid, getPayUConfig());
+                                    if (verified.status === 'success') {
+                                        const result = await processPlanActivation(`payu_${order.txnid}`, verified.mihpayid, 'PAYU_AUTO_HEAL');
+                                        planExpiry = result.planExpiry;
+                                        activePlan = result.planType;
+                                        isUnlimited = true;
+                                        const freshUser = await db.collection('users').doc(phone).get();
+                                        data = freshUser.data() || {};
+                                        break;
+                                    }
+                                } catch (e) { console.error('AUTO HEAL PAYU ERROR:', e.message || e); }
+                            }
+                        }
+                    }
+                } catch (error) {
+                    console.error('AUTO HEAL BALANCE ERROR:', error.message || error);
+                }
+            }
+        }
+
+        const referralCount = Number(data.referralCount || 0);
         const body = { success: true, activePlan, planExpiry, planExpiryIso: planExpiry > 0 ? new Date(planExpiry).toISOString() : null, isUnlimited, totalRides: Number(data.totalRides || 0), referralCode: data.referralCode || '', referralCount };
-        balanceCache.set(phone, { at: Date.now(), body });
+        
+        if (isUnlimited) {
+            balanceCache.set(phone, { at: Date.now(), data, activePlan, planExpiry, isUnlimited });
+        }
         if (balanceCache.size > 5000) balanceCache.clear();
+        
         return res.json(body);
     } catch (error) { return res.status(500).json({ success: false, message: 'Unable to load balance.' }); }
 });
@@ -1256,7 +1320,6 @@ app.post('/api/ride/deduct-credit', verifyFirebaseToken, async (req, res) => {
 app.post('/api/ride/refund-credit', verifyFirebaseToken, async (req, res) => { return res.json({ success: true, refunded: false, alreadyRefunded: false, message: 'Refund not applicable in time-based system.' }); });
 
 app.get('/api/payment/providers', verifyFirebaseToken, async (req, res) => {
-    // 🔥 FAST PATH: Add caching headers
     res.set('Cache-Control', 'public, max-age=3600');
     const razorpayEnabled = Boolean(String(process.env.RAZORPAY_KEY_ID || '').trim() && String(process.env.RAZORPAY_KEY_SECRET || '').trim());
     const payuBaseUrl = String(process.env.PUBLIC_BACKEND_URL || process.env.APP_BASE_URL || '').trim();
@@ -1285,8 +1348,6 @@ app.post('/api/payment/webhook/razorpay', async (req, res) => {
             const orderId = String(paymentEntity?.order_id || orderEntity?.id || '').trim();
             const paymentId = String(paymentEntity?.id || '').trim();
             if (!orderId || !paymentId) return res.status(200).send('Payment details not present; ignored');
-            // Recovery handles the race where checkout returned before the order
-            // record was created; it trusts only the signed webhook + Razorpay order.
             await ensureRazorpayOrderRecord(orderId);
             await processPlanActivation(orderId, paymentId, 'RAZORPAY_WEBHOOK');
         }
@@ -1316,9 +1377,6 @@ app.post('/api/payment/payu/create-order', verifyFirebaseToken, async (req, res)
         const params = { key: cfg.key, txnid, amount, productinfo, firstname: firstName, email, phone, udf1: phone, udf2: '', udf3: '', udf4: '', udf5: '', surl: `${baseUrl}/api/payment/payu/return`, furl: `${baseUrl}/api/payment/payu/return`, curl: `${baseUrl}/api/payment/payu/return` };
         params.hash = generatePayURequestHash(params, cfg.salt);
 
-        // PayU checkout parameters are generated locally. Do not block gateway
-        // launch on Firestore: the signed PayU return / verification API will
-        // create the durable order record before any plan activation.
         console.info('PAYU_CHECKOUT_READY', { elapsedMs: Date.now() - startedAt });
         return res.json({ success: true, provider: 'PAYU', txnid, orderId: txnid, amount, currency: 'INR', planType: planConfig.type, planDurationMs: planConfig.durationMs, checkoutUrl: cfg.paymentUrl, formData: params });
     } catch (error) {
@@ -1458,7 +1516,6 @@ app.get('/api/payment/payu/status/:txnid', verifyFirebaseToken, async (req, res)
             return res.status(403).json({ success: false, message: 'Payment order mismatch.' });
         }
 
-        // Repair a paid order before reporting success to the app.
         if (orderData?.status === 'paid') {
             const result = await processPlanActivation(orderId, String(orderData.paymentId || ''), 'PAYU_STATUS_REPAIR');
             return res.json({
@@ -1468,8 +1525,6 @@ app.get('/api/payment/payu/status/:txnid', verifyFirebaseToken, async (req, res)
             });
         }
 
-        // Recover even if the browser return page was closed or interrupted
-        // before it could create the Firestore payment order.
         let verified;
         try {
             verified = await verifyPayUTransaction(txnid, getPayUConfig());
@@ -1545,9 +1600,6 @@ app.post('/api/payment/create-order', verifyFirebaseToken, async (req, res) => {
         const razorpay = getRazorpay();
         const db = getDB();
 
-        // Reuse a recent unpaid order for the same driver and plan. This makes
-        // a customer Retry resume verification/checkout instead of creating a
-        // fresh payable order. Paid/old orders are never reused.
         const recentOrders = await db.collection('paymentOrders')
             .where('phone', '==', phone)
             .limit(25)
@@ -1595,8 +1647,6 @@ app.post('/api/payment/create-order', verifyFirebaseToken, async (req, res) => {
             throw new Error('Razorpay returned incomplete order details.');
         }
 
-        // Persist the order immediately so a later retry can reuse it and a
-        // webhook can map the captured payment to its driver and plan.
         const orderRef = db.collection('paymentOrders').doc(order.id);
         await createOrReadPaymentOrder(orderRef, {
             orderId: order.id,
@@ -1624,10 +1674,6 @@ app.post('/api/payment/create-order', verifyFirebaseToken, async (req, res) => {
     }
 });
 
-// Recover a captured Razorpay payment when the Android checkout callback or
-// webhook delivery was missed. The client sends ONLY the Payment ID; the
-// server fetches the payment and its linked order directly from Razorpay.
-// This endpoint never creates a new order or initiates another charge.
 app.post('/api/payment/recover', verifyFirebaseToken, async (req, res) => {
     try {
         const phone = getAuthenticatedPhone(req);
@@ -1708,8 +1754,6 @@ app.post('/api/payment/verify', verifyFirebaseToken, async (req, res) => {
         const paymentAmount = Number(payment.amount || 0);
         if (paymentStatus !== 'captured') return res.status(paymentStatus === 'authorized' ? 202 : 400).json({ success: false, pending: paymentStatus === 'authorized', message: paymentStatus === 'authorized' ? 'Payment is authorized but not captured yet. Please retry verification; do not pay again.' : `Payment not successful. Status: ${paymentStatus || 'unknown'}` });
 
-        // If the fast checkout path did not create a Firestore document yet,
-        // rebuild it from the provider order's signed notes and verify ownership.
         if (!orderData) {
             try {
                 orderData = await ensureRazorpayOrderRecord(orderId, phone);
