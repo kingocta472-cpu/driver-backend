@@ -1,5 +1,5 @@
 /*
- * Driver Ride Picker backend. (ULTRA FAST PAYMENT + 100% ACTIVATION)
+ * Driver Ride Picker backend. (Razorpay durable webhook + recovery + idempotent activation)
  */
 
 const express = require('express');
@@ -342,9 +342,9 @@ async function processPlanActivation(orderId, paymentId, paymentGateway) {
         const currentExpiry = Number(freshUser.planExpiry || 0);
 
         if (freshOrder.status === 'paid') {
-            const recordedPaymentId = String(freshOrder.paymentId || '');
-            if (recordedPaymentId && paymentId && recordedPaymentId !== paymentId) {
-                throw new Error('This order has already been fulfilled by a different payment. Please contact support for duplicate captured payments.');
+            const existingPaymentId = String(freshOrder.paymentId || '');
+            if (existingPaymentId && paymentId && existingPaymentId !== paymentId) {
+                throw new Error('This order was already fulfilled by another payment. Duplicate captured payment requires refund review.');
             }
             alreadyProcessed = true;
 
@@ -465,6 +465,39 @@ async function ensureRazorpayOrderRecord(orderId, expectedPhone = '', suppliedOr
         }
     });
 }
+
+
+async function fetchRazorpayOrderPayments(orderId) {
+    const keyId = String(process.env.RAZORPAY_KEY_ID || '').trim();
+    const keySecret = String(process.env.RAZORPAY_KEY_SECRET || '').trim();
+    if (!keyId || !keySecret) throw new Error('Razorpay keys are missing.');
+    const auth = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+    const response = await fetch(`https://api.razorpay.com/v1/orders/${encodeURIComponent(orderId)}/payments`, {
+        headers: { Authorization: `Basic ${auth}` },
+        signal: AbortSignal.timeout(10000)
+    });
+    if (!response.ok) throw new Error(`Razorpay order-payments lookup HTTP ${response.status}`);
+    return response.json();
+}
+
+// Never activate from browser claims or an authorization-only payment.
+// Always fetch the payment directly from Razorpay and validate order, amount,
+// currency and captured status before applying the plan.
+async function activateCapturedRazorpayPayment(orderId, paymentId, source) {
+    const payment = await withTimeout(getRazorpay().payments.fetch(paymentId), 12000, 'Razorpay captured-payment verification');
+    if (String(payment.id || '') !== paymentId || String(payment.order_id || '') !== orderId) {
+        throw new Error('Razorpay payment/order reference mismatch.');
+    }
+    if (String(payment.status || '').toLowerCase() !== 'captured') {
+        throw new Error(`Payment is not captured (status: ${String(payment.status || 'unknown')}).`);
+    }
+    if (String(payment.currency || '').toUpperCase() !== 'INR') throw new Error('Payment currency mismatch.');
+    const orderData = await ensureRazorpayOrderRecord(orderId);
+    if (Number(payment.amount || 0) !== Number(orderData.amountPaise || 0)) throw new Error('Captured payment amount does not match the plan order.');
+    if (String(orderData.currency || '').toUpperCase() !== 'INR') throw new Error('Order currency mismatch.');
+    return processPlanActivation(orderId, paymentId, source);
+}
+
 
 async function ensurePayUOrderRecord(txnid, trustedTransaction, expectedPhone = '') {
     if (!/^[A-Za-z0-9_-]{8,40}$/.test(String(txnid || ''))) throw new Error('Invalid PayU transaction reference.');
@@ -1267,29 +1300,46 @@ app.get('/api/payment/providers', verifyFirebaseToken, async (req, res) => {
 });
 
 app.post('/api/payment/webhook/razorpay', async (req, res) => {
+    // Persist the signed event first. A durable inbox means Razorpay can be
+    // acknowledged quickly and temporary Firestore/provider failures can be
+    // recovered by /api/cron/razorpay-reconcile.
     try {
-        const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
-        if (!secret) { console.error('RAZORPAY_WEBHOOK_SECRET is not set; webhook cannot be authenticated.'); return res.status(500).send('Webhook secret not configured'); }
-        const signature = String(req.headers['x-razorpay-signature'] || '');
+        const secret = String(process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+        if (!secret) {
+            console.error('RAZORPAY_WEBHOOK_SECRET is missing; configure it before enabling the webhook.');
+            return res.status(500).send('Webhook secret not configured');
+        }
         if (!Buffer.isBuffer(req.rawBody)) return res.status(400).send('Raw webhook body unavailable');
-        const expectedSignature = crypto.createHmac('sha256', secret).update(req.rawBody).digest('hex');
-        if (!signature || expectedSignature.length !== signature.length ||
-            !crypto.timingSafeEqual(Buffer.from(expectedSignature, 'utf8'), Buffer.from(signature, 'utf8'))) {
+        const signature = String(req.headers['x-razorpay-signature'] || '');
+        const expected = crypto.createHmac('sha256', secret).update(req.rawBody).digest('hex');
+        const a = Buffer.from(expected, 'utf8');
+        const b = Buffer.from(signature, 'utf8');
+        if (!signature || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
             console.error('Razorpay webhook signature mismatch.');
             return res.status(400).send('Invalid signature');
         }
-        const event = req.body.event;
-        if (event === 'payment.captured') {
-            const paymentEntity = req.body?.payload?.payment?.entity || null;
-            const orderEntity = req.body?.payload?.order?.entity || null;
-            const orderId = String(paymentEntity?.order_id || orderEntity?.id || '').trim();
-            const paymentId = String(paymentEntity?.id || '').trim();
-            if (!orderId || !paymentId) return res.status(200).send('Payment details not present; ignored');
-            // Recovery handles the race where checkout returned before the order
-            // record was created; it trusts only the signed webhook + Razorpay order.
-            await ensureRazorpayOrderRecord(orderId);
-            await processPlanActivation(orderId, paymentId, 'RAZORPAY_WEBHOOK');
-        }
+
+        const event = String(req.body?.event || '');
+        if (event !== 'payment.captured') return res.status(200).send('Ignored');
+        const payment = req.body?.payload?.payment?.entity || null;
+        const orderId = String(payment?.order_id || '').trim();
+        const paymentId = String(payment?.id || '').trim();
+        if (!orderId || !paymentId) return res.status(400).send('Payment/order reference missing');
+
+        const eventId = String(req.body?.id || `${event}_${paymentId}`);
+        const inboxRef = getDB().collection('razorpayWebhookEvents').doc(eventId);
+        await createOrReadPaymentOrder(inboxRef, {
+            eventId, event, orderId, paymentId, status: 'pending',
+            receivedAt: admin.firestore.FieldValue.serverTimestamp()
+        }, existing => {
+            if (String(existing.paymentId || '') !== paymentId || String(existing.orderId || '') !== orderId) {
+                throw new Error('Webhook event ID collision.');
+            }
+        });
+
+        // Acknowledge only after the event is durably stored. Do not wait for
+        // Razorpay API calls here: Razorpay pauses endpoints that exceed 5 sec.
+        // The protected reconciliation job processes this pending event.
         return res.status(200).send('OK');
     } catch (error) {
         console.error('RAZORPAY WEBHOOK ERROR:', error.message || error);
@@ -1545,40 +1595,20 @@ app.post('/api/payment/create-order', verifyFirebaseToken, async (req, res) => {
         const razorpay = getRazorpay();
         const db = getDB();
 
-        // Reuse a recent unpaid order for the same driver and plan. This makes
-        // a customer Retry resume verification/checkout instead of creating a
-        // fresh payable order. Paid/old orders are never reused.
-        const recentOrders = await db.collection('paymentOrders')
-            .where('phone', '==', phone)
-            .limit(25)
-            .get();
-        const reuseWindowMs = 15 * 60 * 1000;
+        // Reuse a recent unpaid order for this same driver and plan. This avoids
+        // creating a fresh payable order when a customer retries after a delay.
+        const recent = await db.collection('paymentOrders').where('phone', '==', phone).limit(30).get();
         const now = Date.now();
-        const reusable = recentOrders.docs
-            .map(doc => ({ id: doc.id, data: doc.data() || {} }))
-            .filter(item => {
-                const d = item.data;
-                const createdAtMs = d.createdAt && typeof d.createdAt.toMillis === 'function'
-                    ? d.createdAt.toMillis() : Number(d.createdAt || 0);
-                return d.status === 'created' &&
-                    Number(d.amountPaise) === amountRupees * 100 &&
-                    String(d.planType || '').toUpperCase() === planType &&
-                    createdAtMs > 0 && now - createdAtMs >= 0 && now - createdAtMs <= reuseWindowMs;
-            })
-            .sort((a, b) => {
-                const at = a.data.createdAt?.toMillis ? a.data.createdAt.toMillis() : Number(a.data.createdAt || 0);
-                const bt = b.data.createdAt?.toMillis ? b.data.createdAt.toMillis() : Number(b.data.createdAt || 0);
-                return bt - at;
-            });
-
+        const reusable = recent.docs.map(d => ({ id: d.id, data: d.data() || {} }))
+            .filter(x => x.data.status === 'created' && Number(x.data.amountPaise) === amountRupees * 100 &&
+                String(x.data.planType || '').toUpperCase() === planType &&
+                x.data.createdAt && typeof x.data.createdAt.toMillis === 'function' &&
+                now - x.data.createdAt.toMillis() >= 0 && now - x.data.createdAt.toMillis() <= 15 * 60 * 1000)
+            .sort((a, b) => b.data.createdAt.toMillis() - a.data.createdAt.toMillis());
         if (reusable.length) {
-            const existingOrderId = reusable[0].id;
-            const existingOrder = await withTimeout(razorpay.orders.fetch(existingOrderId), 12000, 'Razorpay existing order lookup');
-            if (String(existingOrder.id || '') === existingOrderId &&
-                String(existingOrder.status || '').toLowerCase() !== 'paid' &&
-                Number(existingOrder.amount) === amountRupees * 100) {
-                console.info('RAZORPAY_OPEN_ORDER_REUSED', { elapsedMs: Date.now() - startedAt });
-                return res.json({ success: true, keyId: process.env.RAZORPAY_KEY_ID, orderId: existingOrder.id, amount: existingOrder.amount, currency: existingOrder.currency, planType, planDurationMs, reused: true });
+            const oldOrder = await withTimeout(razorpay.orders.fetch(reusable[0].id), 12000, 'Razorpay existing order lookup');
+            if (String(oldOrder.status || '').toLowerCase() !== 'paid' && Number(oldOrder.amount) === amountRupees * 100) {
+                return res.json({ success: true, keyId: process.env.RAZORPAY_KEY_ID, orderId: oldOrder.id, amount: oldOrder.amount, currency: oldOrder.currency, planType, planDurationMs, reused: true });
             }
         }
 
@@ -1595,84 +1625,15 @@ app.post('/api/payment/create-order', verifyFirebaseToken, async (req, res) => {
             throw new Error('Razorpay returned incomplete order details.');
         }
 
-        // Persist the order immediately so a later retry can reuse it and a
-        // webhook can map the captured payment to its driver and plan.
-        const orderRef = db.collection('paymentOrders').doc(order.id);
-        await createOrReadPaymentOrder(orderRef, {
-            orderId: order.id,
-            phone,
-            amountRupees,
-            amountPaise: amountRupees * 100,
-            planType,
-            planDurationMs,
-            currency: 'INR',
-            status: 'created',
-            receipt: String(order.receipt || receipt),
-            createdAt: admin.firestore.FieldValue.serverTimestamp()
-        }, existing => {
-            if (normalizePhone(existing.phone) !== phone || Number(existing.amountPaise) !== amountRupees * 100 || String(existing.planType || '').toUpperCase() !== planType) {
-                throw new Error('Existing Razorpay order record does not match this checkout.');
-            }
-        });
-
+        // Persist the order before returning checkout details so webhook and
+        // recovery can always map the payment to the correct driver and plan.
+        await ensureRazorpayOrderRecord(order.id, phone, order);
         console.info('RAZORPAY_CHECKOUT_READY', { elapsedMs: Date.now() - startedAt });
-        return res.json({ success: true, keyId: process.env.RAZORPAY_KEY_ID, orderId: order.id, amount: order.amount, currency: order.currency, planType, planDurationMs, reused: false });
+        return res.json({ success: true, keyId: process.env.RAZORPAY_KEY_ID, orderId: order.id, amount: order.amount, currency: order.currency, planType, planDurationMs });
     } catch (error) {
         console.error('RAZORPAY CREATE ORDER ERROR:', error.message || error);
         const timedOut = /timed out/i.test(String(error.message || ''));
-        return res.status(timedOut ? 504 : 502).json({ success: false, pending: timedOut, message: timedOut ? 'Razorpay is taking too long to respond. Please check existing payment/order status before retrying; do not pay again.' : (error.message || 'Unable to create Razorpay order.') });
-    }
-});
-
-// Recover a captured Razorpay payment when the Android checkout callback or
-// webhook delivery was missed. The client sends ONLY the Payment ID; the
-// server fetches the payment and its linked order directly from Razorpay.
-// This endpoint never creates a new order or initiates another charge.
-app.post('/api/payment/recover', verifyFirebaseToken, async (req, res) => {
-    try {
-        const phone = getAuthenticatedPhone(req);
-        const paymentId = String(req.body.paymentId || '').trim();
-        if (!phone) return res.status(401).json({ success: false, message: 'Authenticated driver required.' });
-        if (!/^pay_[A-Za-z0-9]+$/.test(paymentId)) return res.status(400).json({ success: false, message: 'Valid Razorpay Payment ID is required.' });
-
-        let payment;
-        try {
-            payment = await withTimeout(getRazorpay().payments.fetch(paymentId), 12000, 'Razorpay payment recovery');
-        } catch (fetchError) {
-            console.error('RAZORPAY PAYMENT RECOVERY FETCH ERROR:', fetchError.message || fetchError);
-            return res.status(503).json({ success: false, pending: true, message: 'Payment status is temporarily unavailable. Please retry verification; do not pay again.' });
-        }
-
-        const orderId = String(payment.order_id || '').trim();
-        if (!orderId) return res.status(400).json({ success: false, message: 'This payment is not linked to a Razorpay order.' });
-        if (String(payment.status || '').toLowerCase() !== 'captured') {
-            const status = String(payment.status || 'unknown').toLowerCase();
-            return res.status(status === 'authorized' ? 202 : 409).json({
-                success: false,
-                pending: status === 'authorized',
-                message: status === 'authorized' ? 'Payment is authorized but not captured yet. Retry verification later; do not pay again.' : `Payment is not captured. Current status: ${status}.`
-            });
-        }
-
-        const orderData = await ensureRazorpayOrderRecord(orderId, phone);
-        if (normalizePhone(orderData.phone) !== phone) return res.status(403).json({ success: false, message: 'Payment order does not belong to this driver.' });
-        if (Number(payment.amount || 0) !== Number(orderData.amountPaise || 0)) return res.status(400).json({ success: false, message: 'Captured payment amount does not match the plan order.' });
-        if (String(payment.currency || '').toUpperCase() !== 'INR' || String(orderData.currency || '').toUpperCase() !== 'INR') {
-            return res.status(400).json({ success: false, message: 'Payment currency mismatch.' });
-        }
-
-        const result = await processPlanActivation(orderId, paymentId, 'RAZORPAY_RECOVERY');
-        return res.json({
-            success: true,
-            alreadyProcessed: result.alreadyProcessed,
-            planType: result.planType,
-            planExpiry: result.planExpiry,
-            planExpiryIso: result.planExpiry ? new Date(result.planExpiry).toISOString() : null,
-            message: `${result.planType} plan is active. Return to the app and refresh plan status.`
-        });
-    } catch (error) {
-        console.error('RAZORPAY PAYMENT RECOVERY ERROR:', error.message || error);
-        return res.status(500).json({ success: false, pending: true, message: 'Payment was received but activation could not be completed yet. Retry verification; do not pay again.' });
+        return res.status(timedOut ? 504 : 502).json({ success: false, message: timedOut ? 'Razorpay is taking too long to respond. Please retry once; no payment has been started.' : (error.message || 'Unable to create Razorpay order.') });
     }
 });
 
@@ -1695,37 +1656,88 @@ app.post('/api/payment/verify', verifyFirebaseToken, async (req, res) => {
             return res.json({ success: true, alreadyProcessed: true, planType: repaired.planType, planExpiry: repaired.planExpiry, planExpiryIso: repaired.planExpiry ? new Date(repaired.planExpiry).toISOString() : null, message: 'Payment already processed; plan status checked.' });
         }
 
-        let payment;
+        let result;
         try {
-            payment = await withTimeout(getRazorpay().payments.fetch(paymentId), 12000, 'Razorpay payment verification');
-        } catch (fetchError) {
-            console.error('RAZORPAY PAYMENT FETCH ERROR:', fetchError.message || fetchError);
-            return res.status(503).json({ success: false, pending: true, message: 'Payment verification is temporarily delayed. Please check payment status again; do not pay twice.' });
-        }
-
-        if (String(payment.order_id || '') !== orderId) return res.status(400).json({ success: false, message: 'Payment order ID mismatch.' });
-        const paymentStatus = String(payment.status || '').toLowerCase();
-        const paymentAmount = Number(payment.amount || 0);
-        if (paymentStatus !== 'captured') return res.status(paymentStatus === 'authorized' ? 202 : 400).json({ success: false, pending: paymentStatus === 'authorized', message: paymentStatus === 'authorized' ? 'Payment is authorized but not captured yet. Please retry verification; do not pay again.' : `Payment not successful. Status: ${paymentStatus || 'unknown'}` });
-
-        // If the fast checkout path did not create a Firestore document yet,
-        // rebuild it from the provider order's signed notes and verify ownership.
-        if (!orderData) {
-            try {
-                orderData = await ensureRazorpayOrderRecord(orderId, phone);
-            } catch (recoveryError) {
-                console.error('RAZORPAY ORDER RECOVERY ERROR:', recoveryError.message || recoveryError);
-                return res.status(503).json({ success: false, pending: true, message: 'Payment received. Order details are being verified; do not pay again. Please check your plan status shortly.' });
+            result = await activateCapturedRazorpayPayment(orderId, paymentId, 'RAZORPAY');
+        } catch (verificationError) {
+            const message = String(verificationError.message || verificationError);
+            if (/timed out|temporarily|not captured/i.test(message)) {
+                return res.status(503).json({ success: false, pending: true, message: 'Payment verification/activation is pending. Tap Retry later; do not pay again.' });
             }
+            throw verificationError;
         }
-
-        if (paymentAmount && Number(orderData.amountPaise) && paymentAmount !== Number(orderData.amountPaise)) return res.status(400).json({ success: false, message: 'Payment amount mismatch.' });
-
-        const result = await processPlanActivation(orderId, paymentId, 'RAZORPAY');
         return res.json({ success: true, alreadyProcessed: result.alreadyProcessed, planType: result.planType, planExpiry: result.planExpiry, planExpiryIso: new Date(result.planExpiry).toISOString(), message: `${result.planType} plan activated successfully.` });
     } catch (error) {
         console.error('RAZORPAY PAYMENT VERIFY ERROR:', error.message || error);
         return res.status(error.statusCode || 500).json({ success: false, message: error.message || 'Unable to verify payment.' });
+    }
+});
+
+
+// Customer retry endpoint: takes only Payment ID. It never creates a new order
+// or starts another charge; it verifies captured status directly with Razorpay.
+app.post('/api/payment/recover', verifyFirebaseToken, async (req, res) => {
+    try {
+        const phone = getAuthenticatedPhone(req);
+        const paymentId = String(req.body?.paymentId || '').trim();
+        if (!phone || !/^pay_[A-Za-z0-9]+$/.test(paymentId)) return res.status(400).json({ success: false, message: 'Authenticated driver and valid Payment ID are required.' });
+        const payment = await withTimeout(getRazorpay().payments.fetch(paymentId), 12000, 'Razorpay recovery lookup');
+        const orderId = String(payment.order_id || '').trim();
+        if (!orderId) return res.status(400).json({ success: false, message: 'Payment is not linked to an order.' });
+        const orderData = await ensureRazorpayOrderRecord(orderId, phone);
+        if (normalizePhone(orderData.phone) !== phone) return res.status(403).json({ success: false, message: 'Payment does not belong to this driver.' });
+        const result = await activateCapturedRazorpayPayment(orderId, paymentId, 'RAZORPAY_RECOVERY');
+        return res.json({ success: true, alreadyProcessed: result.alreadyProcessed, planType: result.planType, planExpiry: result.planExpiry, message: 'Plan activated. Refresh plan status in the app.' });
+    } catch (error) {
+        const msg = String(error.message || error);
+        const pending = /not captured|timed out|temporarily/i.test(msg);
+        return res.status(pending ? 503 : 500).json({ success: false, pending, message: pending ? 'Payment is still being verified. Retry later; do not pay again.' : msg });
+    }
+});
+
+// Vercel Cron should call this endpoint every 1-2 minutes with Authorization:
+// Bearer <CRON_SECRET>. It recovers webhook events and created orders whose
+// captured callback was missed. Limit work per invocation to stay under timeout.
+app.get('/api/cron/razorpay-reconcile', async (req, res) => {
+    try {
+        const secret = String(process.env.CRON_SECRET || '').trim();
+        const auth = String(req.headers.authorization || '');
+        if (!secret || auth !== `Bearer ${secret}`) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        const db = getDB();
+        const summary = { webhookEvents: 0, ordersChecked: 0, activated: 0, pending: 0, errors: 0 };
+        const eventSnap = await db.collection('razorpayWebhookEvents').where('status', '==', 'pending').limit(20).get();
+        for (const doc of eventSnap.docs) {
+            summary.webhookEvents++;
+            const d = doc.data() || {};
+            try {
+                await activateCapturedRazorpayPayment(String(d.orderId), String(d.paymentId), 'RAZORPAY_RECONCILE_WEBHOOK');
+                await doc.ref.set({ status: 'processed', processedAt: admin.firestore.FieldValue.serverTimestamp(), lastError: admin.firestore.FieldValue.delete() }, { merge: true });
+                summary.activated++;
+            } catch (e) {
+                summary.errors++;
+                await doc.ref.set({ attempts: admin.firestore.FieldValue.increment(1), lastError: String(e.message || e).slice(0, 500), lastAttemptAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+            }
+        }
+        const orderSnap = await db.collection('paymentOrders').where('status', '==', 'created').limit(30).get();
+        for (const doc of orderSnap.docs) {
+            summary.ordersChecked++;
+            try {
+                const list = await withTimeout(fetchRazorpayOrderPayments(doc.id), 10500, 'Razorpay order payments lookup');
+                const payments = Array.isArray(list?.items) ? list.items : [];
+                const captured = payments.find(p => String(p.status || '').toLowerCase() === 'captured');
+                if (captured?.id) {
+                    await activateCapturedRazorpayPayment(doc.id, String(captured.id), 'RAZORPAY_RECONCILE_ORDER');
+                    summary.activated++;
+                }
+            } catch (e) {
+                summary.errors++;
+                await doc.ref.set({ reconcileError: String(e.message || e).slice(0, 500), reconcileAttemptAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+            }
+        }
+        return res.json({ success: true, ...summary });
+    } catch (error) {
+        console.error('RAZORPAY RECONCILIATION ERROR:', error.message || error);
+        return res.status(500).json({ success: false, message: 'Reconciliation failed.' });
     }
 });
 
