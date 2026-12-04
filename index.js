@@ -1,5 +1,5 @@
 /*
- * Driver Ride Picker backend. (ULTRA FAST PAYMENT + 100% ACTIVATION + SELF-HEALING + WEBHOOKS + CRON RECONCILE)
+ * Driver Ride Picker backend. (ULTRA FAST PAYMENT + 100% ACTIVATION + SELF-HEALING)
  */
 
 const express = require('express');
@@ -400,159 +400,6 @@ async function processPlanActivation(orderId, paymentId, paymentGateway) {
     userByUidCache.clear();
     invalidateBalanceCache(phone);
     return { alreadyProcessed, planType, planExpiry: newPlanExpiry };
-}
-
-// ============================================================
-// PAYMENT RELIABILITY HELPERS (auto-capture, self-heal, reconcile)
-// ============================================================
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const errText = e => String((e && (e.message || (e.error && e.error.description) || e.description)) || e || 'unknown error');
-const toMillisSafe = v => (v && typeof v.toMillis === 'function') ? v.toMillis() : (v ? new Date(v).getTime() : 0);
-
-function safeEqualStr(a, b) {
-    const x = Buffer.from(String(a || ''), 'utf8');
-    const y = Buffer.from(String(b || ''), 'utf8');
-    return x.length > 0 && x.length === y.length && crypto.timingSafeEqual(x, y);
-}
-
-// Errors that will never succeed on retry (so webhooks should not be retried forever).
-function isPermanentPaymentError(error) {
-    return /could not be verified|mismatch|does not belong|Invalid |Unsupported|does not match|different payment/i.test(errText(error));
-}
-
-/**
- * Razorpay payment kabhi kabhi 'authorized' ya 'created' state me hota hai (auto-capture me 1-5 sec lagte hain).
- * Pehle code turant fetch karke "not captured" bol deta tha => plan activate nahi hota tha.
- * Ab: poll karte hain, aur authorized ho to khud capture bhi karte hain.
- */
-async function fetchCapturedRazorpayPayment(paymentId, opts = {}) {
-    const expectedAmountPaise = Number(opts.expectedAmountPaise || 0);
-    const attempts = opts.attempts || 3;
-    const delayMs = opts.delayMs || 1200;
-    const rz = getRazorpay();
-    let payment = opts.initialPayment || await withTimeout(rz.payments.fetch(paymentId), 12000, 'Razorpay payment fetch');
-    for (let i = 0; i < attempts; i++) {
-        const status = String(payment.status || '').toLowerCase();
-        if (status === 'captured') return payment;
-        if (status !== 'authorized' && status !== 'created') return payment; // failed / refunded
-        if (status === 'authorized' && (!expectedAmountPaise || Number(payment.amount) === expectedAmountPaise)) {
-            try {
-                await withTimeout(rz.payments.capture(paymentId, Number(payment.amount), String(payment.currency || 'INR')), 12000, 'Razorpay capture');
-            } catch (e) {
-                // Auto-capture pehle hi ho chuka ho to yahan error aana normal hai.
-                console.error('RAZORPAY CAPTURE ATTEMPT (ok if already auto-captured):', errText(e));
-            }
-        }
-        await sleep(delayMs);
-        payment = await withTimeout(rz.payments.fetch(paymentId), 12000, 'Razorpay payment fetch');
-    }
-    return payment;
-}
-
-/**
- * Ek order ko gateway se cross-check karke (agar paid hai to) plan activate karta hai.
- * Returns activation result ya null (agar abhi paid nahi / kuch karna nahi).
- */
-async function reconcilePaymentOrder(orderId, order, userPlanExpiry = 0) {
-    const status = String(order.status || '');
-
-    if (status === 'paid') {
-        // Order paid hai; user ka plan peeche ho to repair karo.
-        if (Number(order.planExpiry || 0) > Number(userPlanExpiry || 0)) {
-            return processPlanActivation(orderId, String(order.paymentId || ''), String(order.paymentGateway || 'AUTO_HEAL'));
-        }
-        return null;
-    }
-
-    if (orderId.startsWith('payu_')) {
-        const txnid = String(order.txnid || orderId.slice(5));
-        const verified = await verifyPayUTransaction(txnid, getPayUConfig());
-        if (String(verified.status || '').toLowerCase() !== 'success') return null;
-        const verifiedAmount = Number(Number(verified.amount || verified.transaction_amount || 0).toFixed(2));
-        if (verifiedAmount !== Number(Number(order.amountRupees).toFixed(2))) {
-            console.error('RECONCILE PAYU AMOUNT MISMATCH', orderId);
-            return null;
-        }
-        const verifiedPhone = normalizePhone(verified.udf1 || verified.phone || '');
-        if (verifiedPhone && verifiedPhone !== normalizePhone(order.phone)) {
-            console.error('RECONCILE PAYU PHONE MISMATCH', orderId);
-            return null;
-        }
-        return processPlanActivation(orderId, String(verified.mihpayid || ''), 'PAYU_AUTO_HEAL');
-    }
-
-    // Razorpay
-    const list = await withTimeout(getRazorpay().orders.fetchPayments(orderId), 12000, 'Razorpay order payments');
-    const items = (list && list.items) || [];
-    let target = items.find(p => String(p.status || '').toLowerCase() === 'captured');
-    if (!target) {
-        const authorized = items.find(p => String(p.status || '').toLowerCase() === 'authorized');
-        if (authorized) {
-            const p = await fetchCapturedRazorpayPayment(authorized.id, {
-                expectedAmountPaise: Number(order.amountPaise || 0), attempts: 2, delayMs: 1000, initialPayment: authorized
-            });
-            if (String(p.status || '').toLowerCase() === 'captured') target = p;
-        }
-    }
-    if (!target) return null;
-    if (Number(target.amount) !== Number(order.amountPaise)) {
-        console.error('RECONCILE RAZORPAY AMOUNT MISMATCH', orderId);
-        return null;
-    }
-    return processPlanActivation(orderId, target.id, 'RAZORPAY_AUTO_HEAL');
-}
-
-// Per-user throttle (Redis => saare serverless instances me kaam karta hai)
-const healThrottleLocal = new Map();
-async function shouldRunHeal(phone) {
-    const now = Date.now();
-    if (now - (healThrottleLocal.get(phone) || 0) < 20000) return false;
-    healThrottleLocal.set(phone, now);
-    if (healThrottleLocal.size > 5000) healThrottleLocal.clear();
-    try {
-        const ok = await redis.set(`heal:${phone}`, '1', { nx: true, ex: 45 });
-        return Boolean(ok);
-    } catch (e) {
-        return true; // Redis down ho to bhi heal chalne do
-    }
-}
-async function shouldCheckOrderNow(orderId) {
-    try {
-        const ok = await redis.set(`healord:${orderId}`, '1', { nx: true, ex: 90 });
-        return Boolean(ok);
-    } catch (e) { return true; }
-}
-
-// Is driver ke recent orders check karke stuck payment activate karta hai.
-// NOTE: orderBy nahi lagaya (composite index ki zaroorat nahi) - memory me sort karte hain.
-async function healPendingPayments(phone, userPlanExpiry) {
-    const db = getDB();
-    const snap = await db.collection('paymentOrders').where('phone', '==', phone).limit(50).get();
-    const now = Date.now();
-    const orders = snap.docs
-        .map(d => { const data = d.data() || {}; return { id: d.id, data, createdMs: toMillisSafe(data.createdAt) }; })
-        .filter(o => o.createdMs > 0 && now - o.createdMs <= 48 * 60 * 60 * 1000)
-        .sort((a, b) => b.createdMs - a.createdMs)
-        .slice(0, 8);
-
-    let healed = null;
-    for (const o of orders) {
-        const st = String(o.data.status || '');
-        const ageMs = now - o.createdMs;
-        const eligible = st === 'paid'
-            || (st === 'created' && ageMs <= 6 * 60 * 60 * 1000)
-            || (st === 'failed' && o.id.startsWith('payu_') && ageMs <= 2 * 60 * 60 * 1000);
-        if (!eligible) continue;
-        if (st !== 'paid' && !(await shouldCheckOrderNow(o.id))) continue;
-        try {
-            const current = healed ? Math.max(healed.planExpiry, userPlanExpiry) : userPlanExpiry;
-            const r = await reconcilePaymentOrder(o.id, o.data, current);
-            if (r && (!healed || r.planExpiry > healed.planExpiry)) healed = r;
-        } catch (e) {
-            console.error('AUTO HEAL ORDER ERROR:', o.id, errText(e));
-        }
-    }
-    return healed;
 }
 
 // ============================================================
@@ -1354,21 +1201,76 @@ app.get('/api/user/balance/:phone', verifyFirebaseToken, async (req, res) => {
             isUnlimited = planExpiry > Date.now();
         }
 
-        // SELF-HEALING: gateway pe paid hai par plan activate nahi hua => yahin activate kar do
-        try {
-            if (await shouldRunHeal(phone)) {
-                const healed = await healPendingPayments(phone, planExpiry);
-                if (healed && Number(healed.planExpiry) > planExpiry) {
-                    const freshUser = await getDB().collection('users').doc(phone).get();
-                    if (freshUser.exists) data = freshUser.data() || {};
-                    planExpiry = Number(data.planExpiry || healed.planExpiry);
-                    activePlan = getActivePlanType(data);
-                    isUnlimited = planExpiry > Date.now();
-                    invalidateBalanceCache(phone);
+        // SELF-HEALING: Auto-recover stuck payments
+        if (!isUnlimited) {
+            const healKey = `heal_${phone}`;
+            const lastHeal = balanceCache.get(healKey) || 0;
+            if (Date.now() - lastHeal > 60000) { // Once per minute max
+                balanceCache.set(healKey, Date.now());
+                try {
+                    const db = getDB();
+                    const recentOrders = await db.collection('paymentOrders')
+                        .where('phone', '==', phone)
+                        .orderBy('createdAt', 'desc')
+                        .limit(5)
+                        .get();
+                    
+                    for (const orderDoc of recentOrders.docs) {
+                        const order = orderDoc.data();
+                        const createdAt = order.createdAt && typeof order.createdAt.toMillis === 'function' ? order.createdAt.toMillis() : (order.createdAt ? new Date(order.createdAt).getTime() : 0);
+                        
+                        // Only check recent orders (last 24 hours)
+                        if (Date.now() - createdAt > 24 * 60 * 60 * 1000) continue;
+
+                        if (order.status === 'paid') {
+                            // Order is paid but user plan might not be updated
+                            try {
+                                const result = await processPlanActivation(orderDoc.id, order.paymentId || '', order.paymentGateway || 'RAZORPAY_AUTO_HEAL');
+                                planExpiry = result.planExpiry;
+                                activePlan = result.planType;
+                                isUnlimited = true;
+                                const freshUser = await db.collection('users').doc(phone).get();
+                                data = freshUser.data() || {};
+                                break;
+                            } catch (e) {
+                                console.error('AUTO HEAL PAID ORDER ERROR:', e.message || e);
+                            }
+                        } else if (order.status === 'created') {
+                            // Order is created, check gateway status directly
+                            if (order.orderId && order.orderId.startsWith('order_')) { // Razorpay
+                                try {
+                                    const payments = await getRazorpay().orders.fetchPayments(order.orderId);
+                                    const captured = payments.items.find(p => p.status === 'captured');
+                                    if (captured) {
+                                        const result = await processPlanActivation(order.orderId, captured.id, 'RAZORPAY_AUTO_HEAL');
+                                        planExpiry = result.planExpiry;
+                                        activePlan = result.planType;
+                                        isUnlimited = true;
+                                        const freshUser = await db.collection('users').doc(phone).get();
+                                        data = freshUser.data() || {};
+                                        break;
+                                    }
+                                } catch (e) { console.error('AUTO HEAL RAZORPAY ERROR:', e.message || e); }
+                            } else if (order.txnid) { // PayU
+                                try {
+                                    const verified = await verifyPayUTransaction(order.txnid, getPayUConfig());
+                                    if (verified.status === 'success') {
+                                        const result = await processPlanActivation(`payu_${order.txnid}`, verified.mihpayid, 'PAYU_AUTO_HEAL');
+                                        planExpiry = result.planExpiry;
+                                        activePlan = result.planType;
+                                        isUnlimited = true;
+                                        const freshUser = await db.collection('users').doc(phone).get();
+                                        data = freshUser.data() || {};
+                                        break;
+                                    }
+                                } catch (e) { console.error('AUTO HEAL PAYU ERROR:', e.message || e); }
+                            }
+                        }
+                    }
+                } catch (error) {
+                    console.error('AUTO HEAL BALANCE ERROR:', error.message || error);
                 }
             }
-        } catch (error) {
-            console.error('AUTO HEAL BALANCE ERROR:', errText(error));
         }
 
         const referralCount = Number(data.referralCount || 0);
@@ -1439,34 +1341,20 @@ app.post('/api/payment/webhook/razorpay', async (req, res) => {
             console.error('Razorpay webhook signature mismatch.');
             return res.status(400).send('Invalid signature');
         }
-        const event = String(req.body.event || '');
-        // captured / authorized / order.paid - teeno pe activation try karte hain
-        if (event === 'payment.captured' || event === 'payment.authorized' || event === 'order.paid') {
+        const event = req.body.event;
+        if (event === 'payment.captured') {
             const paymentEntity = req.body?.payload?.payment?.entity || null;
             const orderEntity = req.body?.payload?.order?.entity || null;
             const orderId = String(paymentEntity?.order_id || orderEntity?.id || '').trim();
             const paymentId = String(paymentEntity?.id || '').trim();
             if (!orderId || !paymentId) return res.status(200).send('Payment details not present; ignored');
-
-            const orderData = await ensureRazorpayOrderRecord(orderId);
-            const payment = await fetchCapturedRazorpayPayment(paymentId, {
-                expectedAmountPaise: Number(orderData.amountPaise || 0), attempts: 2, delayMs: 1000
-            });
-            if (String(payment.status || '').toLowerCase() !== 'captured') {
-                // Authorized hai par capture nahi hua - baad me payment.captured event / cron / auto-heal handle karenge.
-                return res.status(200).send('Not captured yet');
-            }
-            if (Number(payment.amount || 0) !== Number(orderData.amountPaise || 0)) {
-                console.error('RAZORPAY WEBHOOK AMOUNT MISMATCH', orderId);
-                return res.status(200).send('Amount mismatch; ignored');
-            }
+            await ensureRazorpayOrderRecord(orderId);
             await processPlanActivation(orderId, paymentId, 'RAZORPAY_WEBHOOK');
         }
         return res.status(200).send('OK');
     } catch (error) {
-        console.error('RAZORPAY WEBHOOK ERROR:', errText(error));
-        if (isPermanentPaymentError(error)) return res.status(200).send('Ignored');
-        return res.status(500).send('Webhook error'); // Razorpay retry karega
+        console.error('RAZORPAY WEBHOOK ERROR:', error.message || error);
+        return res.status(500).send('Webhook error');
     }
 });
 
@@ -1488,20 +1376,6 @@ app.post('/api/payment/payu/create-order', verifyFirebaseToken, async (req, res)
         const productinfo = `Driver Ride Picker ${planConfig.label}`;
         const params = { key: cfg.key, txnid, amount, productinfo, firstname: firstName, email, phone, udf1: phone, udf2: '', udf3: '', udf4: '', udf5: '', surl: `${baseUrl}/api/payment/payu/return`, furl: `${baseUrl}/api/payment/payu/return`, curl: `${baseUrl}/api/payment/payu/return` };
         params.hash = generatePayURequestHash(params, cfg.salt);
-
-        // Order PEHLE hi save karo: agar user payment ke baad app/browser band kar de to bhi
-        // webhook / auto-heal / cron isko pakad ke plan activate kar sakein.
-        try {
-            await getDB().collection('paymentOrders').doc(`payu_${txnid}`).create({
-                orderId: txnid, txnid, paymentGateway: 'PAYU', phone,
-                amountRupees, amountPaise: Math.round(amountRupees * 100),
-                planType: planConfig.type, planDurationMs: planConfig.durationMs,
-                currency: 'INR', status: 'created',
-                createdAt: admin.firestore.FieldValue.serverTimestamp()
-            });
-        } catch (orderWriteError) {
-            console.error('PAYU ORDER RECORD WRITE ERROR (will self-recover later):', errText(orderWriteError));
-        }
 
         console.info('PAYU_CHECKOUT_READY', { elapsedMs: Date.now() - startedAt });
         return res.json({ success: true, provider: 'PAYU', txnid, orderId: txnid, amount, currency: 'INR', planType: planConfig.type, planDurationMs: planConfig.durationMs, checkoutUrl: cfg.paymentUrl, formData: params });
@@ -1692,4 +1566,63 @@ app.get('/api/payment/payu/status/:txnid', verifyFirebaseToken, async (req, res)
 
         const result = await processPlanActivation(orderId, String(verified.mihpayid || ''), 'PAYU_STATUS_RECOVERY');
         return res.json({
-            success: true, txnid, status: 'paid', alreadyProcessed: result.alread
+            success: true, txnid, status: 'paid', alreadyProcessed: result.alreadyProcessed,
+            planType: result.planType, planExpiry: result.planExpiry,
+            planExpiryIso: result.planExpiry ? new Date(result.planExpiry).toISOString() : null,
+            message: 'Verified payment plan is active.'
+        });
+    } catch (error) {
+        console.error('PAYU STATUS/RECOVERY ERROR:', error.message || error);
+        return res.status(500).json({ success: false, message: 'Unable to verify or activate this PayU payment right now. Please retry; do not pay again.' });
+    }
+});
+
+app.post('/api/telemetry/summary', (req, res) => { return res.status(200).json({ success: true, accepted: false, disabled: true }); });
+app.post('/api/telemetry/alert', (req, res) => { return res.status(200).json({ success: true, accepted: false, disabled: true }); });
+app.post('/api/telemetry/compatibility', (req, res) => { return res.status(200).json({ success: true, accepted: false, disabled: true }); });
+app.get('/api/cron/play-store-package-discovery', (req, res) => { return res.status(200).json({ success: true, disabled: true, message: 'Automatic Play Store discovery is disabled.' }); });
+app.post('/api/admin/play-store-package-discovery/run', (req, res) => { if (!verifyAdminToken(req)) return res.status(401).json({ success: false, message: 'Unauthorized.' }); return res.status(200).json({ success: true, disabled: true, message: 'Automatic Play Store discovery is disabled.' }); });
+app.get('/api/cron/hourly-summary', (req, res) => { return res.status(200).json({ success: true, disabled: true, message: 'Automated reports are disabled.' }); });
+app.get('/api/cron/half-hour-summary', (req, res) => { return res.status(200).json({ success: true, disabled: true, message: 'Automated reports are disabled.' }); });
+app.post('/api/admin/telegram/test', (req, res) => { if (!verifyAdminToken(req)) return res.status(401).json({ success: false, message: 'Unauthorized.' }); return res.status(200).json({ success: true, sent: false, disabled: true }); });
+
+app.post('/api/payment/create-order', verifyFirebaseToken, async (req, res) => {
+    const startedAt = Date.now();
+    try {
+        const phone = getAuthenticatedPhone(req);
+        const amountRupees = Number(req.body.amountRupees);
+        if (!phone) return res.status(401).json({ success: false, message: 'Authenticated driver required.' });
+        const planConfig = PLAN_CONFIG_BY_AMOUNT[amountRupees];
+        if (!planConfig) return res.status(400).json({ success: false, message: 'Invalid plan amount.' });
+
+        const planType = planConfig.type;
+        const planDurationMs = planConfig.durationMs;
+        const razorpay = getRazorpay();
+        const db = getDB();
+
+        const recentOrders = await db.collection('paymentOrders')
+            .where('phone', '==', phone)
+            .limit(25)
+            .get();
+        const reuseWindowMs = 15 * 60 * 1000;
+        const now = Date.now();
+        const reusable = recentOrders.docs
+            .map(doc => ({ id: doc.id, data: doc.data() || {} }))
+            .filter(item => {
+                const d = item.data;
+                const createdAtMs = d.createdAt && typeof d.createdAt.toMillis === 'function'
+                    ? d.createdAt.toMillis() : Number(d.createdAt || 0);
+                return d.status === 'created' &&
+                    Number(d.amountPaise) === amountRupees * 100 &&
+                    String(d.planType || '').toUpperCase() === planType &&
+                    createdAtMs > 0 && now - createdAtMs >= 0 && now - createdAtMs <= reuseWindowMs;
+            })
+            .sort((a, b) => {
+                const at = a.data.createdAt?.toMillis ? a.data.createdAt.toMillis() : Number(a.data.createdAt || 0);
+                const bt = b.data.createdAt?.toMillis ? b.data.createdAt.toMillis() : Number(b.data.createdAt || 0);
+                return bt - at;
+            });
+
+        if (reusable.length) {
+            const existingOrderId = reusable[0].id;
+            const existingOrder = await withTimeo
