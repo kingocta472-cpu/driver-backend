@@ -1,6 +1,6 @@
 /*
  * Driver Ride Picker backend. (Razorpay durable webhook + recovery + idempotent activation)
- * FINAL FIXED VERSION – Payment activation ab hamesha hoga.
+ * FINAL FIXED VERSION – No stale cache flapping, no plan overwrite, 100% reliable activation.
  */
 
 const express = require('express');
@@ -42,11 +42,9 @@ let rideConfigCache = { at: 0, body: null };
 const RIDE_CONFIG_CACHE_MS = 60 * 60 * 1000;
 function clearRideConfigCache() { rideConfigCache = { at: 0, body: null }; }
 
-const userByUidCache = new Map();
-const balanceCache = new Map();
-const BALANCE_CACHE_MS = 30000;
-const USER_CACHE_MS = 60000;
-function invalidateBalanceCache(phone) { if (phone) balanceCache.delete(phone); else balanceCache.clear(); }
+// UID -> Phone mapping cache ONLY (never cache planExpiry / userData!)
+const uidToPhoneCache = new Map();
+const UID_PHONE_CACHE_MS = 5 * 60 * 1000;
 
 // ============================================================
 // CONFIG
@@ -205,8 +203,19 @@ function normalizePhone(phone) {
 function normalizeInstallId(installId) { return installId ? String(installId).trim().slice(0, INSTALL_ID_MAX_LENGTH) : ''; }
 function normalizeReferralCode(code) { return code ? String(code).trim().toUpperCase().replace(/[^A-Z0-9]/g, '') : ''; }
 function isValidPin(pin) { return new RegExp(`^\\d{${PIN_LENGTH}}$`).test(String(pin || '').trim()); }
-function isPlanActive(userData) { return userData && Number(userData.planExpiry || 0) > Date.now(); }
-function getActivePlanType(userData) { return isPlanActive(userData) ? String(userData.activePlan || PLAN_TYPE_NONE) : PLAN_TYPE_NONE; }
+
+function safeNumber(value, fallback = 0) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : fallback;
+}
+function isPlanActive(userData) {
+    if (!userData) return false;
+    const expiry = safeNumber(userData.planExpiry, 0);
+    return expiry > Date.now();
+}
+function getActivePlanType(userData) {
+    return isPlanActive(userData) ? String(userData.activePlan || PLAN_TYPE_NONE) : PLAN_TYPE_NONE;
+}
 
 function generateReferralCode() {
     const bytes = crypto.randomBytes(REFERRAL_CODE_LENGTH);
@@ -292,11 +301,7 @@ async function verifyPayUTransaction(txnid, cfg) {
 // ============================================================
 // 🔥 CORE ACTIVATION LOGIC – FULLY FIXED & SELF-HEALING
 // ============================================================
-/**
- * Firestore transaction retry wrapper.
- * Retries on ABORTED (contention) and DEADLINE_EXCEEDED (timeout) errors.
- */
-async function runTransactionWithRetry(fn, maxAttempts = 3) {
+async function runTransactionWithRetry(fn, maxAttempts = 5) {
     let lastError;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
@@ -304,10 +309,14 @@ async function runTransactionWithRetry(fn, maxAttempts = 3) {
         } catch (error) {
             lastError = error;
             const code = error.code;
-            const isRetryable = code === 10 || code === 'ABORTED' || code === 4 || code === 'DEADLINE_EXCEEDED';
+            const msg = String(error.message || '');
+            const isRetryable =
+                code === 10 || code === 'ABORTED' ||
+                code === 4 || code === 'DEADLINE_EXCEEDED' ||
+                /ABORTED|DEADLINE_EXCEEDED/i.test(msg);
             if (!isRetryable || attempt === maxAttempts) throw error;
-            console.warn(`Firestore transaction retry ${attempt}/${maxAttempts} for:`, error.message);
-            await new Promise(r => setTimeout(r, 200 * attempt)); // exponential-ish backoff
+            console.warn(`Firestore transaction retry ${attempt}/${maxAttempts}:`, error.message);
+            await new Promise(r => setTimeout(r, 250 * attempt));
         }
     }
     throw lastError;
@@ -324,10 +333,10 @@ async function processPlanActivation(orderId, paymentId, paymentGateway) {
     if (!phone) throw new Error('Payment order has an invalid driver phone.');
 
     let planType = String(orderData.activatedPlan || orderData.planType || '').toUpperCase();
-    let planDurationMs = Number(orderData.planDurationMs || 0);
+    let planDurationMs = safeNumber(orderData.planDurationMs, 0);
 
-    if (!VALID_PLAN_TYPES.includes(planType) || planDurationMs <= 0) {
-        const fallback = PLAN_CONFIG_BY_AMOUNT[orderData.amountRupees];
+    if (!VALID_PLAN_TYPES.includes(planType) || !Number.isFinite(planDurationMs) || planDurationMs <= 0) {
+        const fallback = PLAN_CONFIG_BY_AMOUNT[Number(orderData.amountRupees)];
         if (fallback) {
             planType = fallback.type;
             planDurationMs = fallback.durationMs;
@@ -349,7 +358,9 @@ async function processPlanActivation(orderId, paymentId, paymentGateway) {
 
         const freshOrder = freshOrderSnapshot.data() || {};
         const freshUser = freshUserSnapshot.data() || {};
-        const currentExpiry = Number(freshUser.planExpiry || 0);
+        const rawCurrentExpiry = Number(freshUser.planExpiry);
+        const currentExpiry = Number.isFinite(rawCurrentExpiry) && rawCurrentExpiry > 0 ? rawCurrentExpiry : 0;
+        const now = Date.now();
 
         // ----------------------------------------------------------
         // Case 1: Order already marked as paid → REPAIR MODE
@@ -361,15 +372,14 @@ async function processPlanActivation(orderId, paymentId, paymentGateway) {
             }
             alreadyProcessed = true;
 
-            // ✅ FIXED: Robust fallback for missing planExpiry / paidAt
             let effectiveExpiry = 0;
 
-            // 1) Prefer the stored planExpiry from the order (most accurate)
-            const storedOrderExpiry = Number(freshOrder.planExpiry || 0);
+            // 1) Stored order planExpiry
+            const storedOrderExpiry = Number(freshOrder.planExpiry);
             if (Number.isFinite(storedOrderExpiry) && storedOrderExpiry > 0) {
                 effectiveExpiry = storedOrderExpiry;
             } else {
-                // 2) Fallback to paidAt + duration
+                // 2) paidAt + duration
                 const paidAt = freshOrder.paidAt;
                 const paidAtMs = paidAt && typeof paidAt.toMillis === 'function'
                     ? paidAt.toMillis()
@@ -378,7 +388,7 @@ async function processPlanActivation(orderId, paymentId, paymentGateway) {
                 if (Number.isFinite(paidAtMs) && paidAtMs > 0) {
                     effectiveExpiry = paidAtMs + planDurationMs;
                 } else {
-                    // 3) Fallback to createdAt + duration
+                    // 3) createdAt + duration
                     const createdAt = freshOrder.createdAt;
                     const createdAtMs = createdAt && typeof createdAt.toMillis === 'function'
                         ? createdAt.toMillis()
@@ -387,38 +397,50 @@ async function processPlanActivation(orderId, paymentId, paymentGateway) {
                     if (Number.isFinite(createdAtMs) && createdAtMs > 0) {
                         effectiveExpiry = createdAtMs + planDurationMs;
                     } else {
-                        // 4) Last resort: grant from now (better than no activation)
-                        effectiveExpiry = Date.now() + planDurationMs;
+                        // 4) Last resort: from now
+                        effectiveExpiry = now + planDurationMs;
                     }
                 }
             }
 
-            // Only extend if this order gives a later expiry than what the user already has.
-            // Never shorten an existing longer plan.
-            if (effectiveExpiry > currentExpiry) {
+            if (!Number.isFinite(effectiveExpiry) || effectiveExpiry <= 0) {
+                effectiveExpiry = now + planDurationMs;
+            }
+
+            const userNeedsUpdate =
+                effectiveExpiry > currentExpiry ||
+                (effectiveExpiry > now &&
+                    (currentExpiry <= now ||
+                        String(freshUser.activePlan || '').toUpperCase() === PLAN_TYPE_NONE ||
+                        !freshUser.activePlan));
+
+            if (userNeedsUpdate) {
                 transaction.update(userRef, {
                     activePlan: planType,
-                    planExpiry: effectiveExpiry,
+                    planExpiry: Math.max(currentExpiry, effectiveExpiry),
                     updatedAt: admin.firestore.FieldValue.serverTimestamp()
                 });
             }
             newPlanExpiry = Math.max(currentExpiry, effectiveExpiry);
 
-            // Also ensure the order has a complete record for future repairs
-            if (!freshOrder.planExpiry || !freshOrder.paidAt) {
-                transaction.update(orderRef, {
-                    planExpiry: effectiveExpiry,
-                    paidAt: freshOrder.paidAt || admin.firestore.FieldValue.serverTimestamp()
-                });
-            }
+            // Repair missing order fields so future runs are clean
+            const orderRepair = {};
+            if (!Number.isFinite(storedOrderExpiry) || storedOrderExpiry <= 0) orderRepair.planExpiry = effectiveExpiry;
+            if (!freshOrder.paidAt) orderRepair.paidAt = admin.firestore.FieldValue.serverTimestamp();
+            if (!freshOrder.activatedPlan) orderRepair.activatedPlan = planType;
+            if (!freshOrder.paymentGateway) orderRepair.paymentGateway = paymentGateway || 'UNKNOWN';
+            if (Object.keys(orderRepair).length > 0) transaction.update(orderRef, orderRepair);
             return;
         }
 
         // ----------------------------------------------------------
         // Case 2: Order not yet paid → Normal activation
         // ----------------------------------------------------------
-        const now = Date.now();
-        newPlanExpiry = (currentExpiry > now ? currentExpiry : now) + planDurationMs;
+        const baseExpiry = Math.max(currentExpiry, now);
+        newPlanExpiry = baseExpiry + planDurationMs;
+        if (!Number.isFinite(newPlanExpiry) || newPlanExpiry <= now) {
+            newPlanExpiry = now + planDurationMs;
+        }
 
         transaction.update(userRef, {
             activePlan: planType,
@@ -435,8 +457,6 @@ async function processPlanActivation(orderId, paymentId, paymentGateway) {
         });
     });
 
-    userByUidCache.clear();
-    invalidateBalanceCache(phone);
     return { alreadyProcessed, planType, planExpiry: newPlanExpiry };
 }
 
@@ -582,7 +602,7 @@ async function ensurePayUOrderRecord(txnid, trustedTransaction, expectedPhone = 
 }
 
 // ============================================================
-// CONFIG MERGE & VALIDATOR (unchanged)
+// CONFIG MERGE & VALIDATOR
 // ============================================================
 function mergeStrategies(baseStrategies, overrideStrategies) {
     const result = {};
@@ -810,26 +830,30 @@ async function verifyFirebaseToken(req, res, next) {
         const decoded = await decodeFirebaseToken(req);
         if (!decoded.uid) return res.status(401).json({ success: false, message: 'Invalid Firebase user.' });
 
+        // Fast path: custom token includes phone claim
         if (decoded.phone) {
-            req.firebaseUser = { uid: decoded.uid, phone: normalizePhone(decoded.phone), decodedToken: decoded };
-            return next();
+            const normalized = normalizePhone(decoded.phone);
+            if (normalized) {
+                req.firebaseUser = { uid: decoded.uid, phone: normalized, decodedToken: decoded };
+                return next();
+            }
         }
 
-        let cachedUser = userByUidCache.get(decoded.uid);
-        if (!cachedUser || Date.now() - cachedUser.at > USER_CACHE_MS) {
+        // Fallback: resolve phone from UID (cache ONLY mapping, never plan data)
+        let cachedMapping = uidToPhoneCache.get(decoded.uid);
+        if (!cachedMapping || Date.now() - cachedMapping.at > UID_PHONE_CACHE_MS) {
             const db = getDB();
             const snapshot = await db.collection('users').where('firebaseUid', '==', decoded.uid).limit(1).get();
             if (snapshot.empty) return res.status(401).json({ success: false, message: 'Driver account authentication required.' });
             const doc = snapshot.docs[0];
-            cachedUser = { at: Date.now(), id: doc.id, data: doc.data() || {} };
-            userByUidCache.set(decoded.uid, cachedUser);
-            if (userByUidCache.size > 5000) userByUidCache.clear();
+            const phone = normalizePhone(doc.id || (doc.data() || {}).phone || '');
+            if (!phone) return res.status(401).json({ success: false, message: 'Driver account authentication required.' });
+            cachedMapping = { at: Date.now(), phone };
+            uidToPhoneCache.set(decoded.uid, cachedMapping);
+            if (uidToPhoneCache.size > 5000) uidToPhoneCache.clear();
         }
-        const userDoc = { id: cachedUser.id };
-        const userData = cachedUser.data;
-        req.firebaseUser = { uid: decoded.uid, phone: normalizePhone(userData.phone || userDoc.id), decodedToken: decoded, userData };
-        req.driverUser = userData;
 
+        req.firebaseUser = { uid: decoded.uid, phone: cachedMapping.phone, decodedToken: decoded };
         next();
     } catch (error) {
         console.error('FIREBASE TOKEN ERROR:', error);
@@ -1075,7 +1099,14 @@ app.post('/api/auth/login', verifyAppCheck, async (req, res) => {
             if (!userData.migratedToTimeSystem) { updates.migratedToTimeSystem = true; }
             if (!userData.v18PromoClaimed) { updates.v18PromoClaimed = true; }
             if (typeof userData.activePlan !== 'string') updates.activePlan = PLAN_TYPE_NONE;
-            if (typeof userData.planExpiry !== 'number') updates.planExpiry = updates.planExpiry || 0;
+
+            // SAFE planExpiry preservation: never reset a valid timestamp on login
+            const rawExpiry = Number(userData.planExpiry);
+            if (!Number.isFinite(rawExpiry) || rawExpiry < 0) {
+                updates.planExpiry = 0;
+            } else if (typeof userData.planExpiry !== 'number') {
+                updates.planExpiry = rawExpiry;
+            }
             if (typeof userData.totalRides !== 'number') updates.totalRides = Number(userData.totalRides || 0);
 
             if (userData.firebaseUid !== driverFirebaseUid) updates.firebaseUid = driverFirebaseUid;
@@ -1186,7 +1217,8 @@ app.post('/api/auth/login', verifyAppCheck, async (req, res) => {
                         const referrerDoc = await transaction.get(referrerRef);
                         if (!referrerDoc.exists) return;
                         const referrerData = referrerDoc.data() || {};
-                        let refExpiry = Number(referrerData.planExpiry || 0);
+                        let refExpiry = Number(referrerData.planExpiry);
+                        if (!Number.isFinite(refExpiry) || refExpiry < 0) refExpiry = 0;
                         const now = Date.now();
                         if (refExpiry < now) refExpiry = now;
                         const updatedExpiry = refExpiry + REFERRAL_BONUS_MS;
@@ -1207,7 +1239,8 @@ app.post('/api/auth/login', verifyAppCheck, async (req, res) => {
             referralCount = Number(referralCountSnapshot.data().count || 0);
         } catch (_) { referralCount = 0; }
 
-        const planExpiry = Number(userData.planExpiry || 0);
+        const planExpiryRaw = Number(userData.planExpiry);
+        const planExpiry = Number.isFinite(planExpiryRaw) && planExpiryRaw > 0 ? planExpiryRaw : 0;
         const activePlan = getActivePlanType(userData);
         const isUnlimited = planExpiry > Date.now();
 
@@ -1215,35 +1248,46 @@ app.post('/api/auth/login', verifyAppCheck, async (req, res) => {
         if (isNewUser) { welcomeMessage = trialAdded ? `Welcome! 24 Hours Free Trial activated.` : 'Account created. This installation has already used the free trial.'; }
         else { welcomeMessage = pinWasCreated ? 'PIN created successfully. Welcome back!' : 'Welcome back!'; }
 
-        userByUidCache.delete(driverFirebaseUid);
-
         return res.json({
             success: true, isNewUser, trialPlanAdded: trialAdded, pinWasCreated, authMethod: 'pin',
             firebaseCustomToken, message: welcomeMessage,
-            user: { phone: userData.phone || phone, firebaseUid: driverFirebaseUid, activePlan, planExpiry, isUnlimited, totalRides: Number(userData.totalRides || 0), referralCode: userData.referralCode || '', referralCount }
+            user: {
+                phone: userData.phone || phone, firebaseUid: driverFirebaseUid,
+                activePlan, planExpiry,
+                planExpiryIso: planExpiry > 0 ? new Date(planExpiry).toISOString() : null,
+                isUnlimited, totalRides: Number(userData.totalRides || 0),
+                referralCode: userData.referralCode || '', referralCount
+            }
         });
     } catch (error) { console.error('PIN LOGIN ERROR:', error); return res.status(500).json({ success: false, message: 'Server error: ' + error.message }); }
 });
 
 // ============================================================
-// USER BALANCE
+// USER BALANCE (Always fresh from Firestore – no stale serverless cache)
 // ============================================================
 app.get('/api/user/balance/:phone', verifyFirebaseToken, async (req, res) => {
     try {
         const phone = normalizePhone(req.params.phone);
         if (!phoneMatchesAuthenticatedUser(req, phone)) return res.status(403).json({ success: false, message: 'You can only access your own account.' });
         res.set('Cache-Control', 'private, no-store');
-        const hit = balanceCache.get(phone);
-        if (hit && Date.now() - hit.at < BALANCE_CACHE_MS) return res.json(hit.body);
         const snapshot = await getDB().collection('users').doc(phone).get();
         if (!snapshot.exists) return res.status(404).json({ success: false, message: 'Driver account not found.' });
         const data = snapshot.data() || {};
-        const referralCount = Number(data.referralCount || 0); const planExpiry = Number(data.planExpiry || 0);
-        const activePlan = getActivePlanType(data); const isUnlimited = planExpiry > Date.now();
-        const body = { success: true, activePlan, planExpiry, planExpiryIso: planExpiry > 0 ? new Date(planExpiry).toISOString() : null, isUnlimited, totalRides: Number(data.totalRides || 0), referralCode: data.referralCode || '', referralCount };
-        balanceCache.set(phone, { at: Date.now(), body });
-        if (balanceCache.size > 5000) balanceCache.clear();
-        return res.json(body);
+        const referralCount = Number(data.referralCount || 0);
+        const rawPlanExpiry = Number(data.planExpiry);
+        const planExpiry = Number.isFinite(rawPlanExpiry) && rawPlanExpiry > 0 ? rawPlanExpiry : 0;
+        const activePlan = getActivePlanType(data);
+        const isUnlimited = planExpiry > Date.now();
+        return res.json({
+            success: true,
+            activePlan,
+            planExpiry,
+            planExpiryIso: planExpiry > 0 ? new Date(planExpiry).toISOString() : null,
+            isUnlimited,
+            totalRides: Number(data.totalRides || 0),
+            referralCode: data.referralCode || '',
+            referralCount
+        });
     } catch (error) { return res.status(500).json({ success: false, message: 'Unable to load balance.' }); }
 });
 
@@ -1271,22 +1315,28 @@ app.get('/api/referral/me', verifyFirebaseToken, async (req, res) => {
 });
 
 // ============================================================
-// RIDE CREDIT
+// RIDE CREDIT (Always fresh plan expiry check from DB)
 // ============================================================
 app.post('/api/ride/deduct-credit', verifyFirebaseToken, async (req, res) => {
     try {
         const phone = normalizePhone(req.body.phone);
         if (!phoneMatchesAuthenticatedUser(req, phone)) return res.status(403).json({ success: false, message: 'You can only use your own account.' });
-        let userData = req.driverUser || {};
-        if (Number(userData.planExpiry || 0) <= Date.now()) {
-            const fresh = await getDB().collection('users').doc(phone).get();
-            if (!fresh.exists) return res.status(404).json({ success: false, message: 'Driver account not found.' });
-            userData = fresh.data() || {};
-            userByUidCache.delete(req.firebaseUser.uid);
-            if (Number(userData.planExpiry || 0) <= Date.now()) return res.status(402).json({ success: false, message: 'Plan expired. Please recharge to continue.' });
+
+        const fresh = await getDB().collection('users').doc(phone).get();
+        if (!fresh.exists) return res.status(404).json({ success: false, message: 'Driver account not found.' });
+        const userData = fresh.data() || {};
+        const rawExpiry = Number(userData.planExpiry);
+        const planExpiry = Number.isFinite(rawExpiry) && rawExpiry > 0 ? rawExpiry : 0;
+
+        if (planExpiry <= Date.now()) {
+            return res.status(402).json({ success: false, message: 'Plan expired. Please recharge to continue.' });
         }
         const activePlanType = getActivePlanType(userData);
-        return res.json({ success: true, alreadyProcessed: false, ridesDeducted: 0, unlimited: true, planType: activePlanType, message: `Unlimited ${activePlanType} plan active. No deduction.` });
+        return res.json({
+            success: true, alreadyProcessed: false, ridesDeducted: 0, unlimited: true,
+            planType: activePlanType, planExpiry, isUnlimited: true,
+            message: `Unlimited ${activePlanType} plan active. No deduction.`
+        });
     } catch (error) { return res.status(error.statusCode || 500).json({ success: false, message: error.message || 'Unable to process ride.' }); }
 });
 
@@ -1478,7 +1528,14 @@ app.post('/api/payment/payu/verify', verifyFirebaseToken, async (req, res) => {
         if (orderData && normalizePhone(orderData.phone) !== phone) return res.status(403).json({ success: false, message: 'Payment order mismatch.' });
         if (orderData?.status === 'paid') {
             const repaired = await processPlanActivation(`payu_${txnid}`, String(orderData.paymentId || ''), 'PAYU_REPAIR');
-            return res.json({ success: true, alreadyProcessed: true, provider: 'PAYU', planType: repaired.planType, planExpiry: repaired.planExpiry, message: 'Payment already processed; plan status checked.' });
+            return res.json({
+                success: true, alreadyProcessed: true, provider: 'PAYU',
+                planType: repaired.planType, activePlan: repaired.planType,
+                planExpiry: repaired.planExpiry,
+                planExpiryIso: repaired.planExpiry ? new Date(repaired.planExpiry).toISOString() : null,
+                isUnlimited: repaired.planExpiry > Date.now(),
+                message: 'Payment already processed; plan status checked.'
+            });
         }
 
         const cfg = getPayUConfig();
@@ -1486,10 +1543,10 @@ app.post('/api/payment/payu/verify', verifyFirebaseToken, async (req, res) => {
         try {
             verified = await verifyPayUTransaction(txnid, cfg);
         } catch (error) {
-            return res.status(202).json({ success: false, alreadyProcessed: false, provider: 'PAYU', status: 'pending', planType: PLAN_TYPE_NONE, planExpiry: 0, message: 'Payment verification pending. Please check again shortly.' });
+            return res.status(202).json({ success: false, alreadyProcessed: false, provider: 'PAYU', status: 'pending', planType: PLAN_TYPE_NONE, activePlan: PLAN_TYPE_NONE, isUnlimited: false, planExpiry: 0, message: 'Payment verification pending. Please check again shortly.' });
         }
         const verifiedStatus = String(verified.status || '').toLowerCase();
-        if (verifiedStatus !== 'success') return res.status(202).json({ success: false, alreadyProcessed: false, provider: 'PAYU', status: verifiedStatus || 'pending', planType: PLAN_TYPE_NONE, planExpiry: 0, message: 'Payment is not confirmed yet.' });
+        if (verifiedStatus !== 'success') return res.status(202).json({ success: false, alreadyProcessed: false, provider: 'PAYU', status: verifiedStatus || 'pending', planType: PLAN_TYPE_NONE, activePlan: PLAN_TYPE_NONE, isUnlimited: false, planExpiry: 0, message: 'Payment is not confirmed yet.' });
         if (String(verified.txnid || txnid) !== txnid) return res.status(400).json({ success: false, message: 'PayU transaction reference mismatch.' });
 
         const verifiedPhone = normalizePhone(verified.udf1 || verified.phone || '');
@@ -1507,7 +1564,14 @@ app.post('/api/payment/payu/verify', verifyFirebaseToken, async (req, res) => {
         }
 
         const result = await processPlanActivation(`payu_${txnid}`, String(verified.mihpayid || ''), 'PAYU');
-        return res.json({ success: true, alreadyProcessed: result.alreadyProcessed, provider: 'PAYU', status: 'success', planType: result.planType, planExpiry: result.planExpiry, planExpiryIso: result.planExpiry ? new Date(result.planExpiry).toISOString() : null, message: 'Payment verified and plan activated.' });
+        return res.json({
+            success: true, alreadyProcessed: result.alreadyProcessed, provider: 'PAYU', status: 'success',
+            planType: result.planType, activePlan: result.planType,
+            planExpiry: result.planExpiry,
+            planExpiryIso: result.planExpiry ? new Date(result.planExpiry).toISOString() : null,
+            isUnlimited: result.planExpiry > Date.now(),
+            message: 'Payment verified and plan activated.'
+        });
     } catch (error) {
         console.error('PAYU VERIFY ERROR:', error.message || error);
         return res.status(500).json({ success: false, message: 'Unable to verify PayU payment right now.' });
@@ -1538,8 +1602,10 @@ app.get('/api/payment/payu/status/:txnid', verifyFirebaseToken, async (req, res)
             const result = await processPlanActivation(orderId, String(orderData.paymentId || ''), 'PAYU_STATUS_REPAIR');
             return res.json({
                 success: true, txnid, status: 'paid', alreadyProcessed: true,
-                planType: result.planType, planExpiry: result.planExpiry,
-                planExpiryIso: result.planExpiry ? new Date(result.planExpiry).toISOString() : null
+                planType: result.planType, activePlan: result.planType,
+                planExpiry: result.planExpiry,
+                planExpiryIso: result.planExpiry ? new Date(result.planExpiry).toISOString() : null,
+                isUnlimited: result.planExpiry > Date.now()
             });
         }
 
@@ -1585,8 +1651,10 @@ app.get('/api/payment/payu/status/:txnid', verifyFirebaseToken, async (req, res)
         const result = await processPlanActivation(orderId, String(verified.mihpayid || ''), 'PAYU_STATUS_RECOVERY');
         return res.json({
             success: true, txnid, status: 'paid', alreadyProcessed: result.alreadyProcessed,
-            planType: result.planType, planExpiry: result.planExpiry,
+            planType: result.planType, activePlan: result.planType,
+            planExpiry: result.planExpiry,
             planExpiryIso: result.planExpiry ? new Date(result.planExpiry).toISOString() : null,
+            isUnlimited: result.planExpiry > Date.now(),
             message: 'Verified payment plan is active.'
         });
     } catch (error) {
@@ -1632,9 +1700,42 @@ app.post('/api/payment/create-order', verifyFirebaseToken, async (req, res) => {
                 x.data.createdAt && typeof x.data.createdAt.toMillis === 'function' &&
                 now - x.data.createdAt.toMillis() >= 0 && now - x.data.createdAt.toMillis() <= 15 * 60 * 1000)
             .sort((a, b) => b.data.createdAt.toMillis() - a.data.createdAt.toMillis());
+
         if (reusable.length) {
             const oldOrder = await withTimeout(razorpay.orders.fetch(reusable[0].id), 12000, 'Razorpay existing order lookup');
-            if (String(oldOrder.status || '').toLowerCase() !== 'paid' && Number(oldOrder.amount) === amountRupees * 100) {
+            const oldStatus = String(oldOrder.status || '').toLowerCase();
+
+            // If old order is already PAID on Razorpay, recover/activate instead of charging again!
+            if (oldStatus === 'paid') {
+                try {
+                    const list = await withTimeout(fetchRazorpayOrderPayments(oldOrder.id), 10000, 'Razorpay paid order recovery');
+                    const captured = (Array.isArray(list?.items) ? list.items : []).find(p => String(p.status || '').toLowerCase() === 'captured');
+                    if (captured?.id) {
+                        const result = await activateCapturedRazorpayPayment(oldOrder.id, String(captured.id), 'RAZORPAY_CREATE_ORDER_RECOVERY');
+                        return res.json({
+                            success: true, alreadyPaid: true, alreadyProcessed: result.alreadyProcessed,
+                            keyId: process.env.RAZORPAY_KEY_ID,
+                            orderId: oldOrder.id, paymentId: String(captured.id),
+                            amount: oldOrder.amount, currency: oldOrder.currency,
+                            planType: result.planType, activePlan: result.planType,
+                            planDurationMs,
+                            planExpiry: result.planExpiry,
+                            planExpiryIso: result.planExpiry ? new Date(result.planExpiry).toISOString() : null,
+                            isUnlimited: result.planExpiry > Date.now(),
+                            message: 'Payment already captured; plan activated/repaired.'
+                        });
+                    }
+                } catch (recoverErr) {
+                    console.error('REUSABLE PAID ORDER RECOVERY ERROR:', recoverErr.message || recoverErr);
+                }
+                return res.status(409).json({
+                    success: false, alreadyPaid: true, pendingRecovery: true,
+                    orderId: oldOrder.id,
+                    message: 'Aapka payment pehle hi ho chuka hai. App refresh karein; dobara pay na karein.'
+                });
+            }
+
+            if (Number(oldOrder.amount) === amountRupees * 100) {
                 return res.json({
                     success: true, keyId: process.env.RAZORPAY_KEY_ID,
                     orderId: oldOrder.id, amount: oldOrder.amount, currency: oldOrder.currency,
@@ -1696,8 +1797,10 @@ app.post('/api/payment/verify', verifyFirebaseToken, async (req, res) => {
             const repaired = await processPlanActivation(orderId, paymentId, 'RAZORPAY_REPAIR');
             return res.json({
                 success: true, alreadyProcessed: true,
-                planType: repaired.planType, planExpiry: repaired.planExpiry,
+                planType: repaired.planType, activePlan: repaired.planType,
+                planExpiry: repaired.planExpiry,
                 planExpiryIso: repaired.planExpiry ? new Date(repaired.planExpiry).toISOString() : null,
+                isUnlimited: repaired.planExpiry > Date.now(),
                 message: 'Payment already processed; plan status checked.'
             });
         }
@@ -1714,8 +1817,10 @@ app.post('/api/payment/verify', verifyFirebaseToken, async (req, res) => {
         }
         return res.json({
             success: true, alreadyProcessed: result.alreadyProcessed,
-            planType: result.planType, planExpiry: result.planExpiry,
-            planExpiryIso: new Date(result.planExpiry).toISOString(),
+            planType: result.planType, activePlan: result.planType,
+            planExpiry: result.planExpiry,
+            planExpiryIso: result.planExpiry ? new Date(result.planExpiry).toISOString() : null,
+            isUnlimited: result.planExpiry > Date.now(),
             message: `${result.planType} plan activated successfully.`
         });
     } catch (error) {
@@ -1738,7 +1843,14 @@ app.post('/api/payment/recover', verifyFirebaseToken, async (req, res) => {
         const orderData = await ensureRazorpayOrderRecord(orderId, phone);
         if (normalizePhone(orderData.phone) !== phone) return res.status(403).json({ success: false, message: 'Payment does not belong to this driver.' });
         const result = await activateCapturedRazorpayPayment(orderId, paymentId, 'RAZORPAY_RECOVERY');
-        return res.json({ success: true, alreadyProcessed: result.alreadyProcessed, planType: result.planType, planExpiry: result.planExpiry, message: 'Plan activated. Refresh plan status in the app.' });
+        return res.json({
+            success: true, alreadyProcessed: result.alreadyProcessed,
+            planType: result.planType, activePlan: result.planType,
+            planExpiry: result.planExpiry,
+            planExpiryIso: result.planExpiry ? new Date(result.planExpiry).toISOString() : null,
+            isUnlimited: result.planExpiry > Date.now(),
+            message: 'Plan activated. Refresh plan status in the app.'
+        });
     } catch (error) {
         const msg = String(error.message || error);
         const pending = /not captured|timed out|temporarily/i.test(msg);
